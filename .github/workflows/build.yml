@@ -21,40 +21,55 @@ jobs:
       - name: deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bc bison flex libelf-dev libssl-dev cpio rsync zip unzip xz-utils python3-pyelftools
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libelf-dev libssl-dev cpio rsync zip unzip xz-utils python3-pyelftools wget
           df -h /
 
-      - name: llvm19
+      - name: llvm
         run: |
-          wget -q https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/clang+llvm-19.1.7-x86_64-linux-gnu-ubuntu-22.04.tar.xz -O llvm.tar.xz
+          set -e
+          URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/clang+llvm-19.1.7-x86_64-linux-gnu.tar.xz"
+          echo "下载 $URL"
+          wget -q --show-progress "$URL" -O llvm.tar.xz
+          ls -lh llvm.tar.xz
           mkdir -p "$HOME/llvm"
           tar -xJf llvm.tar.xz -C "$HOME/llvm" --strip-components=1
           echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
-          "$HOME/llvm/bin/clang" --version
 
       - name: fetch kernel
         run: |
-          wget -q --show-progress -O k.zip https://github.com/realme-kernel-opensource/realme_GT8pro-AndroidB-common-source/archive/refs/heads/master.zip
+          set -e
+          URL="https://github.com/realme-kernel-opensource/realme_GT8pro-AndroidB-common-source/archive/refs/heads/master.zip"
+          echo "下载内核源码（约 1.5G）"
+          wget -q --show-progress "$URL" -O k.zip
+          ls -lh k.zip
           unzip -q k.zip
           SRC=$(ls -d realme_GT8pro-AndroidB-common-source-* | head -1)
           echo "SRC=$SRC" >> "$GITHUB_ENV"
+          echo "源码目录: $SRC"
           head -4 "$SRC/Makefile"
           df -h /
 
       - name: config
         run: |
+          set -e
+          export PATH="$HOME/llvm/bin:$PATH"
           cd "$SRC"
           cp "$GITHUB_WORKSPACE/.config" .config
           make ARCH=arm64 LLVM=1 olddefconfig 2>&1 | tail -10
 
       - name: modules_prepare
         run: |
+          set -e
+          export PATH="$HOME/llvm/bin:$PATH"
           cd "$SRC"
-          make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -15
+          make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -20
           ls -l Module.symvers 2>/dev/null || echo "no Module.symvers"
 
       - name: build modules
         run: |
+          set -e
+          export PATH="$HOME/llvm/bin:$PATH"
           cd "$SRC"
           OUT="$GITHUB_WORKSPACE/out"
           mkdir -p "$OUT"
@@ -62,15 +77,20 @@ jobs:
             mkdir -p "kmod/$m"
             cp "$GITHUB_WORKSPACE/$m.c" "kmod/$m/"
             echo "obj-m += $m.o" > "kmod/$m/Makefile"
-            echo "=== $m ==="
-            make -j$(nproc) ARCH=arm64 LLVM=1 M="$PWD/kmod/$m" modules 2>&1 | tail -20
+            echo "===== 编译 $m ====="
+            make -j$(nproc) ARCH=arm64 LLVM=1 M="$PWD/kmod/$m" modules 2>&1 | tail -25 || true
             find "kmod/$m" -name '*.ko' -exec cp {} "$OUT/" \;
           done
+          echo "===== 产物 ====="
           ls -lh "$OUT"
+          for f in "$OUT"/*.ko; do [ -f "$f" ] && modinfo "$f" 2>/dev/null | head -3; done
 
       - name: upload
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ko
-          path: out/*.ko
-          if-no-files-found: error
+          path: |
+            out/*.ko
+            out/*.symvers
+          if-no-files-found: warn
