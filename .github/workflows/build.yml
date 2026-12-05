@@ -1,4 +1,4 @@
-name: Build Kernel Modules
+name: build
 
 on:
   workflow_dispatch:
@@ -11,88 +11,66 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: 冻结磁盘空间
+      - name: free disk
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
-          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
 
-      - name: 安装依赖
+      - name: deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev \
-            cpio rsync zip unzip xz-utils zstd \
-            python3-pyelftools
-          clang --version || true
+          sudo apt-get install -y --no-install-recommends bc bison flex libelf-dev libssl-dev cpio rsync zip unzip xz-utils python3-pyelftools
+          df -h /
 
-      - name: 安装 LLVM 19
+      - name: llvm19
         run: |
-          LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/clang+llvm-19.1.7-x86_64-linux-gnu-ubuntu-22.04.tar.xz"
-          wget -q "$LLVM_URL" -O llvm.tar.xz
+          wget -q https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/clang+llvm-19.1.7-x86_64-linux-gnu-ubuntu-22.04.tar.xz -O llvm.tar.xz
           mkdir -p "$HOME/llvm"
           tar -xJf llvm.tar.xz -C "$HOME/llvm" --strip-components=1
-          echo "$HOME/llvm/bin" >> $GITHUB_PATH
+          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
           "$HOME/llvm/bin/clang" --version
 
-      - name: 下载内核源码
+      - name: fetch kernel
         run: |
-          echo "下载 realme GT8 Pro common-source (6.12.23)..."
-          URL="https://github.com/realme-kernel-opensource/realme_GT8pro-AndroidB-common-source/archive/refs/heads/master.zip"
-          wget -q --show-progress "$URL" -O kernel.zip
-          ls -lh kernel.zip
-          unzip -q kernel.zip
-          ls -d */
-          # 找到解压出的目录
+          wget -q --show-progress -O k.zip https://github.com/realme-kernel-opensource/realme_GT8pro-AndroidB-common-source/archive/refs/heads/master.zip
+          unzip -q k.zip
           SRC=$(ls -d realme_GT8pro-AndroidB-common-source-* | head -1)
-          echo "SRC_DIR=$SRC" >> $GITHUB_ENV
-          echo "内核源码: $SRC"
-          head -5 "$SRC/Makefile"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+          head -4 "$SRC/Makefile"
+          df -h /
 
-      - name: 准备编译
+      - name: config
         run: |
-          SRC="$SRC_DIR"
           cd "$SRC"
           cp "$GITHUB_WORKSPACE/.config" .config
-          # 用设备配置对齐
-          make ARCH=arm64 LLVM=1 olddefconfig 2>&1 | tail -20 || true
-          echo "=== 配置差异检查 ==="
-          grep -E "^CONFIG_CFI_CLANG|^CONFIG_MODVERSIONS|^CONFIG_LTO" .config || true
+          make ARCH=arm64 LLVM=1 olddefconfig 2>&1 | tail -10
 
-      - name: 编译模块
+      - name: modules_prepare
         run: |
-          SRC="$SRC_DIR"
           cd "$SRC"
-          make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -20
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          for m in cvchg uv2800; do
-            mkdir -p "drivers/$m"
-            cp "$GITHUB_WORKSPACE/$m.c" "drivers/$m/"
-            cat > "drivers/$m/Makefile" <<EOF
-obj-m += $m.o
-EOF
-            cat >> "drivers/$m/Kconfig" <<EOF
-config ${m^^}
-	tristate "$m"
-	default m
-EOF
-            echo "obj-m += $m/" >> "drivers/Makefile.extra"
-          done
-          # 直接在树外编译
-          for m in cvchg uv2800; do
-            echo "=== 编译 $m ==="
-            make -j$(nproc) ARCH=arm64 LLVM=1 M="$PWD/drivers/$m" modules 2>&1 | tail -25
-          done
-          find . -name "*.ko" -newermt "-10 minutes" | head -10
+          make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -15
+          ls -l Module.symvers 2>/dev/null || echo "no Module.symvers"
 
-      - name: 上传产物
+      - name: build modules
+        run: |
+          cd "$SRC"
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+          for m in cvchg uv2800; do
+            mkdir -p "kmod/$m"
+            cp "$GITHUB_WORKSPACE/$m.c" "kmod/$m/"
+            echo "obj-m += $m.o" > "kmod/$m/Makefile"
+            echo "=== $m ==="
+            make -j$(nproc) ARCH=arm64 LLVM=1 M="$PWD/kmod/$m" modules 2>&1 | tail -20
+            find "kmod/$m" -name '*.ko' -exec cp {} "$OUT/" \;
+          done
+          ls -lh "$OUT"
+
+      - name: upload
         uses: actions/upload-artifact@v4
         with:
-          name: modules
-          path: |
-            **/*.ko
-            **/Module.symvers
-          if-no-files-found: warn
+          name: ko
+          path: out/*.ko
+          if-no-files-found: error
