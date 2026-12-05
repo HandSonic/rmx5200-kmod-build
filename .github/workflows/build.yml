@@ -1,5 +1,9 @@
 name: build
 
+# Based on KernelSU-Next/.github/workflows/ddk-lkm-ksu.yml (DDK-min image).
+# The image ships a prepared KDIR with a complete Module.symvers for the KMI,
+# so no kernel build is needed here.
+
 on:
   workflow_dispatch:
   push:
@@ -7,126 +11,52 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 350
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android16-6.12-20260828
+      options: --privileged
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free space and install dependencies
+      - name: Show KDIR contents
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc "$AGENT_TOOLSDIRECTORY" || true
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libdw-dev libssl-dev cpio rsync zip unzip xz-utils \
-            python3-pyelftools wget curl pahole dwarves
-          df -h /
+          set -eu
+          echo "ARCH=$ARCH KDIR=$KDIR"
+          ls -d /opt/ddk/src/* 2>/dev/null || true
+          ls -d /opt/ddk/* 2>/dev/null || true
+          K=${KDIR:-/opt/ddk/kdir/android16-6.12}
+          echo "--- probe KDIR=$K ---"
+          ls -l "$K/Module.symvers" 2>/dev/null || echo "no Module.symvers at $K"
+          head -3 "$K/Module.symvers" 2>/dev/null || true
 
-      - name: Download exact matching toolchain
+      - name: Build cvchg.ko and uv2800.ko
         run: |
-          set -e
-          BASE=https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225
-          mkdir -p "$HOME/tc"
-          wget -q --show-progress "$BASE/clang-r536225.zip" -O "$HOME/tc/clang.zip"
-          wget -q --show-progress "$BASE/rust.zip" -O "$HOME/tc/rust.zip"
-          wget -q --show-progress "$BASE/build-tools.zip" -O "$HOME/tc/build-tools.zip"
-          unzip -q "$HOME/tc/clang.zip" -d "$HOME/tc/clang19"
-          unzip -q "$HOME/tc/rust.zip" -d "$HOME/tc/rust"
-          unzip -q "$HOME/tc/build-tools.zip" -d "$HOME/tc/build-tools"
-          "$HOME/tc/clang19/bin/clang" --version
-          "$HOME/tc/rust/bin/rustc" --version
-          rm -f "$HOME/tc"/*.zip
-          df -h /
-
-      - name: Download exact AOSP 6.12.69 source
-        run: |
-          set -euo pipefail
-          TAR=kernel.tar.gz
-          URL="https://android.googlesource.com/kernel/common/+archive/refs/tags/android16-6.12.69_r00.tar.gz"
-          for try in 1 2 3; do
-            wget -q --show-progress "$URL" -O "$TAR" && break
-            test "$try" -lt 3 || exit 1
-            sleep 30
-          done
-          ls -lh "$TAR"
-          mkdir kernel
-          tar -xzf "$TAR" -C kernel
-          test -f kernel/Makefile
-          head -4 kernel/Makefile
-          # The archive has no .git; setlocalversion must not render "-dirty".
-          sed -i 's/ -dirty//g' kernel/scripts/setlocalversion || true
-          df -h /
-
-      - name: Prepare device config
-        run: |
-          set -euo pipefail
-          cp "$GITHUB_WORKSPACE/.config" kernel/device.config
-          # gendwarfksyms cannot read zstd-compressed DWARF, which the device
-          # config enables. CRC generation only needs symbol types, so use plain
-          # DWARF here; this does not change symbol CRCs or struct sizes.
-          sed -i 's/^CONFIG_DEBUG_INFO_COMPRESSED_ZSTD=y/# CONFIG_DEBUG_INFO_COMPRESSED_ZSTD is not set/' kernel/device.config
-          sed -i 's/^CONFIG_DEBUG_INFO_COMPRESSED_ZSTD=.*/# CONFIG_DEBUG_INFO_COMPRESSED_ZSTD is not set/' kernel/device.config
-          grep -E '^CONFIG_(LOCALVERSION|LOCALVERSION_AUTO|MODULE_SCMVERSION|CFI_CLANG|MODVERSIONS|GENDWARFKSYMS)=' kernel/device.config
-          grep -cE '^CONFIG_DEBUG_INFO_COMPRESSED' kernel/device.config || true
-
-      - name: Build kernel and generate Module.symvers
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/tc/clang19/bin:$HOME/tc/rust/bin:$HOME/tc/build-tools/bin:$PATH"
-          export CC="$HOME/tc/clang19/bin/clang"
-          export HOSTCC="$HOME/tc/clang19/bin/clang"
-          export RUSTC="$HOME/tc/rust/bin/rustc"
-          export BINDGEN="$HOME/tc/rust/bin/bindgen"
-          export LIBCLANG_PATH="$HOME/tc/clang19/lib"
-          export LLVM=1 LLVM_IAS=1 ARCH=arm64 SUBARCH=arm64
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm
-          export OBJCOPY=llvm-objcopy STRIP=llvm-strip
-          export KCFLAGS="-no-canonical-prefixes -Wno-error -D__ANDROID_COMMON_KERNEL__"
-          cd kernel
-          mkdir -p out
-          cp device.config out/.config
-          make O=out olddefconfig
-          grep -E '^CONFIG_(LOCALVERSION|CFI_CLANG|MODVERSIONS|RUST|LTO)=' out/.config
-          # vmlinux (not Image) is what writes the complete Module.symvers that
-          # modpost resolves out-of-tree modules against.
-          make -j$(nproc) O=out vmlinux modules
-          test -s out/Module.symvers
-          echo "--- Module.symvers ($(wc -l < out/Module.symvers) lines) ---"
-          grep -E ' (module_layout|_printk|register_kprobe|unregister_kprobe)$' out/Module.symvers
-          df -h /
-
-      - name: Build cvchg and uv2800
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/tc/clang19/bin:$HOME/tc/rust/bin:$HOME/tc/build-tools/bin:$PATH"
-          export CC="$HOME/tc/clang19/bin/clang"
-          export HOSTCC="$HOME/tc/clang19/bin/clang"
-          export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm
-          export OBJCOPY=llvm-objcopy STRIP=llvm-strip
-          export LLVM=1 LLVM_IAS=1 ARCH=arm64 SUBARCH=arm64
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          export KCFLAGS="-no-canonical-prefixes -Wno-error -D__ANDROID_COMMON_KERNEL__"
-          OUT="$GITHUB_WORKSPACE/out"
-          mkdir -p "$OUT" kernel/out/kmod
+          set -eu
+          K=${KDIR:-/opt/ddk/kdir/android16-6.12}
+          test -s "$K/Module.symvers" || { echo "KDIR with Module.symvers not found"; exit 1; }
+          OUT=/github/workspace/out
+          mkdir -p "$OUT"
           for m in cvchg uv2800; do
-            mkdir -p "kernel/out/kmod/$m"
-            cp "$GITHUB_WORKSPACE/$m.c" "kernel/out/kmod/$m/"
-            echo "obj-m += $m.o" > "kernel/out/kmod/$m/Makefile"
-            make -j$(nproc) O=out M="$PWD/out/kmod/$m" modules
-            cp "out/kmod/$m/$m.ko" "$OUT/"
+            echo "===== $m ====="
+            rm -rf "/tmp/$m"
+            mkdir -p "/tmp/$m"
+            cp "$GITHUB_WORKSPACE/$m.c" "/tmp/$m/"
+            echo "obj-m += $m.o" > "/tmp/$m/Makefile"
+            make -C "$K" M="/tmp/$m" CC=clang modules
+            cp "/tmp/$m/$m.ko" "$OUT/"
           done
-          cp out/Module.symvers "$OUT/"
+          cp "$K/Module.symvers" "$OUT/"
           ls -lh "$OUT"
 
-      - name: Verify ABI and ELF structure
+      - name: Verify ABI
         run: |
-          set -euo pipefail
+          set -eu
           python3 "$GITHUB_WORKSPACE/scripts/verify_ko.py" out "$GITHUB_WORKSPACE/scripts/expected_crc.json"
 
-      - name: Upload verified modules
+      - name: Upload modules
         uses: actions/upload-artifact@v4
         with:
-          name: rmx5200-6.12.69-modules
+          name: rmx5200-modules
           path: out/
           if-no-files-found: error
