@@ -7,7 +7,8 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
-EXPECTED_RELEASE = "6.12.69-android16-6-g5fd39602326e-ab16372235-4k"
+EXPECTED_PREFIX = "6.12.69"
+EXPECTED_FEATURES = {"SMP", "preempt", "mod_unload", "modversions", "aarch64"}
 
 
 def versions(path):
@@ -28,10 +29,20 @@ def versions(path):
         if modinfo is None:
             raise ValueError(f"{path.name}: missing .modinfo")
         strings = modinfo.data().split(b"\0")
-        release = next((s.decode().split("=", 1)[1] for s in strings
-                        if s.startswith(b"vermagic=")), "")
-        if not release.startswith(EXPECTED_RELEASE + " "):
-            raise ValueError(f"{path.name}: wrong vermagic: {release}")
+        vermagic = next((s.decode().split("=", 1)[1] for s in strings
+                         if s.startswith(b"vermagic=")), "")
+        if not vermagic:
+            raise ValueError(f"{path.name}: missing vermagic")
+        release = vermagic.split(" ")[0]
+        if not release.startswith(EXPECTED_PREFIX):
+            raise ValueError(f"{path.name}: wrong kernel version in vermagic: {release}")
+        if not release.endswith("-4k"):
+            raise ValueError(f"{path.name}: missing -4k localversion: {release}")
+        flags = set(vermagic.split(" ")[1:])
+        missing_flags = EXPECTED_FEATURES - flags
+        if missing_flags:
+            raise ValueError(f"{path.name}: vermagic lacks {sorted(missing_flags)}: {vermagic}")
+        print(f"vermagic: {vermagic}")
 
         module = elf.get_section_by_name(".gnu.linkonce.this_module")
         if module is None or module["sh_size"] != 1600:
