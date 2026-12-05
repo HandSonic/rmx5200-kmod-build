@@ -23,12 +23,19 @@ jobs:
         run: |
           set -eu
           echo "ARCH=$ARCH KDIR=$KDIR"
-          ls -d /opt/ddk/src/* 2>/dev/null || true
-          ls -d /opt/ddk/* 2>/dev/null || true
-          K=${KDIR:-/opt/ddk/kdir/android16-6.12}
-          echo "--- probe KDIR=$K ---"
-          ls -l "$K/Module.symvers" 2>/dev/null || echo "no Module.symvers at $K"
-          head -3 "$K/Module.symvers" 2>/dev/null || true
+          for K in "$KDIR" /opt/ddk/kdir/android16-6.12; do
+            [ -d "$K" ] || continue
+            echo "--- $K ---"
+            ls -l "$K/Module.symvers" 2>/dev/null || echo "  no Module.symvers"
+          done
+          echo "--- real vermagic source ---"
+          grep -m1 '' /opt/ddk/src/android16-6.12/Makefile 2>/dev/null || true
+
+      - name: Install pyelftools
+        run: |
+          python3 -m pip install --quiet pyelftools || \
+          apk add --no-cache py3-pyelftools || \
+          (apt-get update -qq && apt-get install -y -qq python3-pyelftools)
 
       - name: Build cvchg.ko and uv2800.ko
         run: |
@@ -44,10 +51,13 @@ jobs:
             cp "$GITHUB_WORKSPACE/$m.c" "/tmp/$m/"
             echo "obj-m += $m.o" > "/tmp/$m/Makefile"
             make -C "$K" M="/tmp/$m" CC=clang modules
-            cp "/tmp/$m/$m.ko" "$OUT/"
+            cp "/tmp/$m/$m.ko" "$OUT/" || { echo "no $m.ko produced"; exit 1; }
           done
           cp "$K/Module.symvers" "$OUT/"
-          ls -lh "$OUT"
+          echo "--- built ko ---"
+          ls -lh "$OUT"/*.ko
+          echo "--- vermagic of built modules ---"
+          for f in "$OUT"/*.ko; do echo -n "$(basename "$f"): "; strings "$f" | grep -m1 '^vermagic='; done
 
       - name: Verify ABI
         run: |
