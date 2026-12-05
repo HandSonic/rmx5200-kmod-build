@@ -18,8 +18,8 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc "$AGENT_TOOLSDIRECTORY" || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev cpio rsync zip unzip xz-utils \
-            python3-pyelftools wget curl pahole
+            bc bison flex libelf-dev libdw-dev libssl-dev cpio rsync zip unzip xz-utils \
+            python3-pyelftools wget curl pahole dwarves
           df -h /
 
       - name: Download exact matching toolchain
