@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Reject .ko files that do not match the running RMX5200 kernel ABI."""
+import json
+import struct
+import sys
+from pathlib import Path
+
+from elftools.elf.elffile import ELFFile
+
+EXPECTED_RELEASE = "6.12.69-android16-6-g5fd39602326e-ab16372235-4k"
+
+
+def versions(path):
+    found = {}
+    with path.open("rb") as stream:
+        elf = ELFFile(stream)
+        section = elf.get_section_by_name("__versions")
+        if section is None:
+            raise ValueError(f"{path.name}: missing __versions (CONFIG_MODVERSIONS required)")
+        data = section.data()
+        if len(data) % 64:
+            raise ValueError(f"{path.name}: invalid __versions size {len(data)}")
+        for offset in range(0, len(data), 64):
+            crc, name = struct.unpack_from("<Q56s", data, offset)
+            found[name.split(b"\0", 1)[0].decode()] = crc
+
+        modinfo = elf.get_section_by_name(".modinfo")
+        if modinfo is None:
+            raise ValueError(f"{path.name}: missing .modinfo")
+        strings = modinfo.data().split(b"\0")
+        release = next((s.decode().split("=", 1)[1] for s in strings
+                        if s.startswith(b"vermagic=")), "")
+        if not release.startswith(EXPECTED_RELEASE + " "):
+            raise ValueError(f"{path.name}: wrong vermagic: {release}")
+
+        module = elf.get_section_by_name(".gnu.linkonce.this_module")
+        if module is None or module["sh_size"] != 1600:
+            size = module["sh_size"] if module else None
+            raise ValueError(f"{path.name}: this_module is {size}, expected 1600 (0x640)")
+    return found
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: verify_ko.py OUT_DIR expected_crc.json")
+    out = Path(sys.argv[1])
+    expected = {k: int(v, 16) for k, v in json.loads(Path(sys.argv[2]).read_text()).items()}
+
+    files = sorted(out.glob("*.ko"))
+    if not files:
+        raise SystemExit("no .ko files found")
+
+    for path in files:
+        actual = versions(path)
+        missing = sorted(set(expected) - set(actual))
+        if missing:
+            raise SystemExit(f"{path.name}: missing CRC entries: {', '.join(missing)}")
+        mismatches = [(name, crc, actual[name]) for name, crc in expected.items()
+                      if actual[name] != crc]
+        if mismatches:
+            details = ", ".join(f"{n}: expected 0x{e:08x}, got 0x{a:08x}"
+                                for n, e, a in mismatches)
+            raise SystemExit(f"{path.name}: ABI mismatch: {details}")
+        print(f"VERIFIED {path.name}: vermagic, 0x640 this_module, {len(expected)} known CRCs")
+
+    # These are the two symbols not present in the inspected stock module.
+    # Still reject accidental absence so the final insmod test cannot fail on
+    # a missing symbol-version entry.
+    required = {"register_kprobe", "unregister_kprobe"}
+    for path in files:
+        actual = versions(path)
+        missing = sorted(required - set(actual))
+        if missing:
+            raise SystemExit(f"{path.name}: missing CRC entries: {', '.join(missing)}")
+        print(f"VERIFIED {path.name}: kprobe CRC entries present")
+
+
+if __name__ == "__main__":
+    main()

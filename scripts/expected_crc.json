@@ -1,0 +1,11 @@
+{
+  "module_layout": "0x797f2b3e",
+  "_printk": "0x16b5b21d",
+  "memcpy": "0x8a7493b2",
+  "memset": "0x110f4d3a",
+  "__stack_chk_fail": "0xd272d446",
+  "alt_cb_patch_nops": "0xb8c8345a",
+  "kstrtoint": "0x8a4521ee",
+  "param_ops_bool": "0xd0f4936b",
+  "param_ops_int": "0xd0f4936b"
+}

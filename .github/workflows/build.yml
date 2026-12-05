@@ -13,84 +13,103 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: free disk
+      - name: Free space and install dependencies
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc "$AGENT_TOOLSDIRECTORY" || true
-          df -h /
-
-      - name: deps
-        run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev cpio rsync zip unzip xz-utils python3-pyelftools wget
+            bc bison flex libelf-dev libssl-dev cpio rsync zip unzip xz-utils \
+            python3-pyelftools wget curl pahole
           df -h /
 
-      - name: llvm
+      - name: Download exact matching toolchain
         run: |
           set -e
-          URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/clang+llvm-19.1.7-x86_64-linux-gnu.tar.xz"
-          echo "下载 $URL"
-          wget -q --show-progress "$URL" -O llvm.tar.xz
-          ls -lh llvm.tar.xz
-          mkdir -p "$HOME/llvm"
-          tar -xJf llvm.tar.xz -C "$HOME/llvm" --strip-components=1
-          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
-
-      - name: fetch kernel
-        run: |
-          set -e
-          URL="https://github.com/realme-kernel-opensource/realme_GT8pro-AndroidB-common-source/archive/refs/heads/master.zip"
-          echo "下载内核源码（约 1.5G）"
-          wget -q --show-progress "$URL" -O k.zip
-          ls -lh k.zip
-          unzip -q k.zip
-          SRC=$(ls -d realme_GT8pro-AndroidB-common-source-* | head -1)
-          echo "SRC=$SRC" >> "$GITHUB_ENV"
-          echo "源码目录: $SRC"
-          head -4 "$SRC/Makefile"
+          BASE=https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang19-r536225
+          mkdir -p "$HOME/tc"
+          wget -q --show-progress "$BASE/clang-r536225.zip" -O "$HOME/tc/clang.zip"
+          wget -q --show-progress "$BASE/rust.zip" -O "$HOME/tc/rust.zip"
+          wget -q --show-progress "$BASE/build-tools.zip" -O "$HOME/tc/build-tools.zip"
+          unzip -q "$HOME/tc/clang.zip" -d "$HOME/tc/clang19"
+          unzip -q "$HOME/tc/rust.zip" -d "$HOME/tc/rust"
+          unzip -q "$HOME/tc/build-tools.zip" -d "$HOME/tc/build-tools"
+          "$HOME/tc/clang19/bin/clang" --version
+          "$HOME/tc/rust/bin/rustc" --version
+          rm -f "$HOME/tc"/*.zip
           df -h /
 
-      - name: config
+      - name: Download exact AOSP 6.12.69 source
         run: |
           set -e
-          export PATH="$HOME/llvm/bin:$PATH"
-          cd "$SRC"
-          cp "$GITHUB_WORKSPACE/.config" .config
-          make ARCH=arm64 LLVM=1 olddefconfig 2>&1 | tail -10
+          wget -q --show-progress -O kernel.tar.gz \
+            https://android.googlesource.com/kernel/common/+archive/refs/tags/android16-6.12.69_r00.tar.gz
+          ls -lh kernel.tar.gz
+          mkdir kernel
+          tar -xzf kernel.tar.gz -C kernel
+          head -4 kernel/Makefile
+          df -h /
 
-      - name: modules_prepare
+      - name: Prepare device config
         run: |
           set -e
-          export PATH="$HOME/llvm/bin:$PATH"
-          cd "$SRC"
-          make -j$(nproc) ARCH=arm64 LLVM=1 modules_prepare 2>&1 | tail -20
-          ls -l Module.symvers 2>/dev/null || echo "no Module.symvers"
+          cp "$GITHUB_WORKSPACE/.config" kernel/.config
+          # Match the running kernel's release string exactly.
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-android16-6-g5fd39602326e-ab16372235-4k"/' kernel/.config
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=.*/CONFIG_LOCALVERSION_AUTO=n/' kernel/.config
+          grep -E '^CONFIG_(LOCALVERSION|CFI_CLANG|MODVERSIONS|RUST|LTO)' kernel/.config
 
-      - name: build modules
+      - name: Build kernel and generate Module.symvers
         run: |
-          set -e
-          export PATH="$HOME/llvm/bin:$PATH"
-          cd "$SRC"
+          set -euo pipefail
+          export PATH="$HOME/tc/clang19/bin:$HOME/tc/rust/bin:$HOME/tc/build-tools/bin:$PATH"
+          export CC="$HOME/tc/clang19/bin/clang"
+          export HOSTCC="$HOME/tc/clang19/bin/clang"
+          export RUSTC="$HOME/tc/rust/bin/rustc"
+          export BINDGEN="$HOME/tc/rust/bin/bindgen"
+          export LIBCLANG_PATH="$HOME/tc/clang19/lib"
+          export LLVM=1 LLVM_IAS=1 ARCH=arm64 SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm
+          export OBJCOPY=llvm-objcopy STRIP=llvm-strip
+          export KCFLAGS="-no-canonical-prefixes -Wno-error -D__ANDROID_COMMON_KERNEL__"
+          cd kernel
+          make -j$(nproc) O=out olddefconfig
+          make -j$(nproc) O=out Image modules
+          test -s out/Module.symvers
+          grep -E ' (module_layout|_printk|register_kprobe)$' out/Module.symvers
+          df -h /
+
+      - name: Build cvchg and uv2800
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/tc/clang19/bin:$HOME/tc/rust/bin:$HOME/tc/build-tools/bin:$PATH"
+          export CC="$HOME/tc/clang19/bin/clang"
+          export HOSTCC="$HOME/tc/clang19/bin/clang"
+          export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm
+          export OBJCOPY=llvm-objcopy STRIP=llvm-strip
+          export LLVM=1 LLVM_IAS=1 ARCH=arm64 SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export KCFLAGS="-no-canonical-prefixes -Wno-error -D__ANDROID_COMMON_KERNEL__"
           OUT="$GITHUB_WORKSPACE/out"
-          mkdir -p "$OUT"
+          mkdir -p "$OUT" kernel/out/kmod
           for m in cvchg uv2800; do
-            mkdir -p "kmod/$m"
-            cp "$GITHUB_WORKSPACE/$m.c" "kmod/$m/"
-            echo "obj-m += $m.o" > "kmod/$m/Makefile"
-            echo "===== 编译 $m ====="
-            make -j$(nproc) ARCH=arm64 LLVM=1 M="$PWD/kmod/$m" modules 2>&1 | tail -25 || true
-            find "kmod/$m" -name '*.ko' -exec cp {} "$OUT/" \;
+            mkdir -p "kernel/out/kmod/$m"
+            cp "$GITHUB_WORKSPACE/$m.c" "kernel/out/kmod/$m/"
+            echo "obj-m += $m.o" > "kernel/out/kmod/$m/Makefile"
+            make -j$(nproc) O=out M="$PWD/out/kmod/$m" modules
+            cp "out/kmod/$m/$m.ko" "$OUT/"
           done
-          echo "===== 产物 ====="
+          cp out/Module.symvers "$OUT/"
           ls -lh "$OUT"
-          for f in "$OUT"/*.ko; do [ -f "$f" ] && modinfo "$f" 2>/dev/null | head -3; done
 
-      - name: upload
-        if: always()
+      - name: Verify ABI and ELF structure
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/scripts/verify_ko.py" out "$GITHUB_WORKSPACE/scripts/expected_crc.json"
+
+      - name: Upload verified modules
         uses: actions/upload-artifact@v4
         with:
-          name: ko
-          path: |
-            out/*.ko
-            out/*.symvers
-          if-no-files-found: warn
+          name: rmx5200-6.12.69-modules
+          path: out/
+          if-no-files-found: error
