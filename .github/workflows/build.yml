@@ -42,7 +42,8 @@ jobs:
           set -eu
           K=${KDIR:-/opt/ddk/kdir/android16-6.12}
           test -s "$K/Module.symvers" || { echo "KDIR with Module.symvers not found"; exit 1; }
-          OUT=/github/workspace/out
+          OUT="$GITHUB_WORKSPACE/out"
+          rm -rf "$OUT"
           mkdir -p "$OUT"
           for m in cvchg uv2800; do
             echo "===== $m ====="
@@ -70,5 +71,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rmx5200-modules
-          path: /github/workspace/out/
+          path: out/
           if-no-files-found: error
