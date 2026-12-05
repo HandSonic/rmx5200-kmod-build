@@ -51,12 +51,12 @@ jobs:
 
       - name: Prepare device config
         run: |
-          set -e
-          cp "$GITHUB_WORKSPACE/.config" kernel/.config
-          # Match the running kernel's release string exactly.
-          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-android16-6-g5fd39602326e-ab16372235-4k"/' kernel/.config
-          sed -i 's/^CONFIG_LOCALVERSION_AUTO=.*/CONFIG_LOCALVERSION_AUTO=n/' kernel/.config
-          grep -E '^CONFIG_(LOCALVERSION|CFI_CLANG|MODVERSIONS|RUST|LTO)' kernel/.config
+          set -euo pipefail
+          cp "$GITHUB_WORKSPACE/.config" kernel/device.config
+          # Exactly match the running kernel's release string.
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-android16-6-g5fd39602326e-ab16372235-4k"/' kernel/device.config
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=.*/CONFIG_LOCALVERSION_AUTO=n/' kernel/device.config
+          grep -E '^CONFIG_(LOCALVERSION|CFI_CLANG|MODVERSIONS|RUST|LTO)' kernel/device.config
 
       - name: Build kernel and generate Module.symvers
         run: |
@@ -73,7 +73,10 @@ jobs:
           export OBJCOPY=llvm-objcopy STRIP=llvm-strip
           export KCFLAGS="-no-canonical-prefixes -Wno-error -D__ANDROID_COMMON_KERNEL__"
           cd kernel
-          make -j$(nproc) O=out olddefconfig
+          mkdir -p out
+          cp device.config out/.config
+          make O=out olddefconfig
+          grep -E '^CONFIG_(LOCALVERSION|CFI_CLANG|MODVERSIONS|RUST|LTO)=' out/.config
           make -j$(nproc) O=out Image modules
           test -s out/Module.symvers
           grep -E ' (module_layout|_printk|register_kprobe)$' out/Module.symvers
