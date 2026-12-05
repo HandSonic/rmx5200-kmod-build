@@ -62,11 +62,13 @@ jobs:
       - name: Verify ABI
         run: |
           set -eu
-          python3 "$GITHUB_WORKSPACE/scripts/verify_ko.py" out "$GITHUB_WORKSPACE/scripts/expected_crc.json"
+          ls -l "$GITHUB_WORKSPACE/out"/*.ko
+          python3 "$GITHUB_WORKSPACE/scripts/verify_ko.py" \
+            "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/scripts/expected_crc.json"
 
       - name: Upload modules
         uses: actions/upload-artifact@v4
         with:
           name: rmx5200-modules
-          path: out/
+          path: /github/workspace/out/
           if-no-files-found: error
