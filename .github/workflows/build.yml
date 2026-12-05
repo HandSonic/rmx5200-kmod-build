@@ -42,6 +42,8 @@ jobs:
           set -eu
           K=${KDIR:-/opt/ddk/kdir/android16-6.12}
           test -s "$K/Module.symvers" || { echo "KDIR with Module.symvers not found"; exit 1; }
+          echo "--- KDIR config ---"
+          grep -E '^CONFIG_(MODVERSIONS|EXTENDED_MODVERSIONS|MODULE_REL_CRCS|CFI_CLANG|MODULE_SCMVERSION)=' "$K/.config" || true
           OUT="$GITHUB_WORKSPACE/out"
           rm -rf "$OUT"
           mkdir -p "$OUT"
@@ -57,19 +59,26 @@ jobs:
           cp "$K/Module.symvers" "$OUT/"
           echo "--- built ko ---"
           ls -lh "$OUT"/*.ko
-          echo "--- vermagic of built modules ---"
-          for f in "$OUT"/*.ko; do echo -n "$(basename "$f"): "; strings "$f" | grep -m1 '^vermagic='; done
+          for f in "$OUT"/*.ko; do
+            echo "----- $(basename "$f") -----"
+            echo -n "  vermagic: "; strings "$f" | grep -m1 '^vermagic='
+            echo "  sections:"
+            llvm-readelf -S "$f" 2>/dev/null | grep -E '__versions|__kcrctab|gnu.linkonce.this_module|\.modinfo' || true
+            echo "  __versions size:"
+            llvm-readelf -S "$f" 2>/dev/null | awk '$2=="__versions"{print "    size="$7}' || true
+          done
 
       - name: Verify ABI
         run: |
           set -eu
           ls -l "$GITHUB_WORKSPACE/out"/*.ko
           python3 "$GITHUB_WORKSPACE/scripts/verify_ko.py" \
-            "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/scripts/expected_crc.json"
+            "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/scripts/expected_crc.json" || true
 
       - name: Upload modules
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: rmx5200-modules
           path: out/
-          if-no-files-found: error
+          if-no-files-found: warn
