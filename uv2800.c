@@ -144,6 +144,12 @@ struct uv_profile {
 
 static const struct uv_profile uv_profiles[] = {
 	{
+		.name = "ColorOS 17 / RMX5200 (6.12.69)",
+		.get_off = 0xe4, .get_want = 0xb9000283, .get_reg = 3,
+		.set_off = 0x4c, .set_want = 0x2a0103f3, .set_reg = 19,
+		.set_ptr = 0,
+	},
+	{
 		.name = "ColorOS 16/17",
 		.get_off = 0xe0, .get_want = 0xb9000263, .get_reg = 3,
 		.set_off = 0x34, .set_want = 0x2a0103f3, .set_reg = 1,
