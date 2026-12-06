@@ -798,8 +798,8 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (num < 1 || num > PUC_MAXROWS)
 		return puc_skip(3, "num out of range", num, PUC_MAXROWS);
 
-	/* 一次性只读诊断：记录本机实际曲线布局，不改变任何写入行为。 */
-	if (READ_ONCE(ladder_probe) && atomic_read(&puc_calls) == 1) {
+	/* 只读诊断：打印本机实际曲线，不改变任何写入行为。 */
+	if (READ_ONCE(ladder_probe)) {
 		pr_info("cvchg: PUC_DIAG puc=%px desc=%px rows=%px num=%u want=%d\n",
 			(void *)puc, (void *)desc, (void *)rows, num, READ_ONCE(ladder_vbat));
 		for (i = 0; i < (int)num; i++) {
@@ -807,6 +807,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 			pr_info("cvchg: PUC_DIAG row[%d]=%u,%u,%u,%u,%u\n",
 				i, row[0], row[1], row[2], row[3], row[4]);
 		}
+		WRITE_ONCE(ladder_probe, false);
 	}
 
 	/* 全表逐行校验。布局来自 ostrategy.h 的 packed struct：
