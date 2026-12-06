@@ -828,16 +828,59 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		return puc_skip(6, "last exit not set", num, row[3]);
 
 	want = READ_ONCE(ladder_vbat);
+	prev_vbat = 0;
+	for (i = 0; i < (int)num; i++)
+		puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
+	prev_vbat = row[1];
 
-	if (READ_ONCE(ladder_probe) && (atomic_read(&puc_calls) % 50) == 0)
-		pr_info("cvchg: puc num=%u last=[%u %u %u %u]\n",
-			num, row[0], row[1], row[2], row[3]);
+	/* 4560mV 以下统一使用本表首档电流，解除原厂 8A/7.5A/6.4A... 的提前降流。
+	 * 4560mV 及以上的原厂收尾电流、末档电压和退出条件全部保留。
+	 * 不引入高于首档的新电流上限，且仍受 BATT_TEMP/IBAT_OVER/适配器等 voter 约束。 */
+	for (i = 0; i < (int)num - 1; i++) {
+		unsigned long a = rows + (unsigned long)i * PUC_ROW_SZ + 0x8;
+		unsigned long flags;
+		u32 cur_ibus;
+		bool did_patch = false;
+		bool table_full = false;
+
+		puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
+		if ((int)row[1] >= 4560 || (int)row[3] != 0)
+			continue;
+		cur_ibus = row[2];
+		if (cur_ibus >= row[0])
+			continue;
+
+		puc_lock(&flags);
+		if (READ_ONCE(ladder_hook) &&
+		    (!atomic_read(&puc_poisoned) || READ_ONCE(ladder_force))) {
+			u32 live_ibus = puc_rd_u32((const void *)a);
+			u32 max_ibus = puc_rd_u32((const void *)rows);
+
+			if (live_ibus == cur_ibus && max_ibus > live_ibus && max_ibus <= 20000) {
+				if (puc_save_orig_locked(a, live_ibus, max_ibus)) {
+					WRITE_ONCE(*(u32 *)a, max_ibus);
+					did_patch = true;
+				} else {
+					table_full = true;
+				}
+			}
+		}
+		puc_unlock(flags);
+
+		if (table_full)
+			puc_poison("save table full");
+		if (did_patch) {
+			atomic_inc(&puc_patch);
+			pr_info("cvchg: puc row[%d] ibus %u -> %u (vbat=%u)\n",
+				i, cur_ibus, row[0], row[1]);
+		}
+	}
 
 	/* 末档抬 target_vbat（解除 curve exit）：二次检查 ladder_hook + 保存原值 + 写入同一把锁 */
-	if (row[1] >= 4000 && want >= 4400 && want > (int)row[1] && want <= 4600) {
+	if (prev_vbat >= 4000 && want >= 4400 && want > (int)prev_vbat && want <= 4600) {
 		unsigned long a = rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
 		unsigned long flags;
-		u32 cur_vbat = row[1];
+		u32 cur_vbat = prev_vbat;
 		bool did_patch = false;
 		bool table_full = false;
 
