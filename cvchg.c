@@ -798,6 +798,17 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (num < 1 || num > PUC_MAXROWS)
 		return puc_skip(3, "num out of range", num, PUC_MAXROWS);
 
+	/* 一次性只读诊断：记录本机实际曲线布局，不改变任何写入行为。 */
+	if (READ_ONCE(ladder_probe) && atomic_read(&puc_calls) == 1) {
+		pr_info("cvchg: PUC_DIAG puc=%px desc=%px rows=%px num=%u want=%d\n",
+			(void *)puc, (void *)desc, (void *)rows, num, READ_ONCE(ladder_vbat));
+		for (i = 0; i < (int)num; i++) {
+			puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
+			pr_info("cvchg: PUC_DIAG row[%d]=%u,%u,%u,%u,%u\n",
+				i, row[0], row[1], row[2], row[3], row[4]);
+		}
+	}
+
 	/* 全表逐行校验：
 	 * 行布局（共 0x14 = 20B，5×u32，离线 RE 确认）：
 	 *   row[0] (+0x00): target_curr (mA, 合法 0..12000)
