@@ -517,21 +517,39 @@ static int cv_resolve_puc(void)
 		pr_err("cvchg: anchor desc 解码失败 %#lx\n", desc);
 		return -EINVAL;
 	}
-	gd = puc_rd_u64((const void *)(desc + 0x38));
-	if (!kaddr_valid(gd) || (gd & 3)) {
-		pr_err("cvchg: anchor get_data 指针非法 %#lx\n", gd);
-		return -EINVAL;
+	/*
+	 * struct oplus_chg_strategy_desc 中 strategy_get_data 的偏移：
+	 *   +0x18 alloc / +0x20 alloc_by_node / +0x28 alloc_by_param_head
+	 *   +0x30 release / +0x38 init / +0x40 get_data / +0x48 set_process_data
+	 * 旧内核（C15~C17）实测 0x38；6.12.69 的 oplus_strategy.h 显示为 0x40。
+	 * 两个候选都尝试，以"入口是函数序言 && 结构偏移指纹通过"为准。
+	 */
+	gd = 0;
+	{
+		static const int cand[] = { 0x40, 0x38 };
+		int ci;
+
+		for (ci = 0; ci < (int)ARRAY_SIZE(cand); ci++) {
+			u64 v = puc_rd_u64((const void *)(desc + cand[ci]));
+			int off = 0;
+
+			if (!kaddr_valid(v) || (v & 3))
+				continue;
+			if (!puc_entry_ok(cv_rd32(v)))
+				continue;
+			if (!cv_fingerprint(v, &off))
+				continue;
+			if (!cv_has_stride(v))
+				continue;
+			gd = v;
+			doff = off;
+			pr_info("cvchg: desc+%#x -> get_data=%px desc_off=%#x\n",
+				cand[ci], (void *)v, off);
+			break;
+		}
 	}
-	if (!puc_entry_ok(cv_rd32(gd))) {
-		pr_err("cvchg: anchor get_data 入口指纹不符 %#lx\n", gd);
-		return -EINVAL;
-	}
-	if (!cv_fingerprint(gd, &doff)) {
-		pr_err("cvchg: 结构偏移指纹未匹配\n");
-		return -EINVAL;
-	}
-	if (!cv_has_stride(gd)) {
-		pr_err("cvchg: 行步长指纹未匹配\n");
+	if (!gd) {
+		pr_err("cvchg: 结构偏移指纹未匹配（desc+0x38/0x40 均不匹配）\n");
 		return -EINVAL;
 	}
 	g_puc_addr = gd;
