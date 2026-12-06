@@ -809,25 +809,22 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		}
 	}
 
-	/* 全表逐行校验：
-	 * 行布局（共 0x14 = 20B，5×u32，离线 RE 确认）：
-	 *   row[0] (+0x00): target_curr (mA, 合法 0..12000)
-	 *   row[1] (+0x04): target_vbat (mV, 合法 3800..4700，逐行单调不减)
-	 *   row[2] (+0x08): step/exit 辅参 (合法 0..20000)
-	 *   row[3] (+0x0c): flags（仅低 3 位有效，末档 bit0 必须置 1）
-	 *   row[4] (+0x10): 保留/辅参
-	 * 循环正常结束时，row[0..4] 即为末档行（num - 1）。*/
+	/* 全表逐行校验。布局来自 ostrategy.h 的 packed struct：
+	 * row[0]=target_vbus, row[1]=target_vbat, row[2]=target_ibus,
+	 * row[3]=exit（非零表示末档）, row[4]=target_time。 */
 	for (i = 0; i < (int)num; i++) {
 		puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
-		if (row[1] < 3800 || row[1] > 4700 || row[2] > 20000 ||
-		    row[0] > 12000 || (row[3] & ~7u))
+		if ((int)row[0] < 0 || row[0] > 22000 ||
+		    (int)row[1] < 3800 || row[1] > 4700 ||
+		    (int)row[2] < 0 || row[2] > 20000 ||
+		    (int)row[3] < 0 || row[3] > 20000 || row[4] > 65535)
 			return puc_skip(4, "row range", num, row[1]);
 		if (i && row[1] < prev_vbat)
 			return puc_skip(5, "row order", num, row[1]);
 		prev_vbat = row[1];
 	}
-	if (!(row[3] & 1u))
-		return puc_skip(6, "last flag bit0 not set", num, row[3]);
+	if (row[3] == 0)
+		return puc_skip(6, "last exit not set", num, row[3]);
 
 	want = READ_ONCE(ladder_vbat);
 
