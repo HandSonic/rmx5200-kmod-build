@@ -73,12 +73,15 @@ static inline int bsm_uint(struct bsm_out *dst, unsigned int value)
 }
 
 /* Data belongs to the caller. Never edit a buffer owned by the driver. */
-static inline int bsm_event(char *data, const struct bsm_values *v,
-			    char *buf, size_t cap)
+static inline int bsm_event_select(char *data, const struct bsm_values *v,
+				   char *buf, size_t cap, unsigned int required,
+				   unsigned int *matched)
 {
 	static const char *const keys[] = {
-		"POWER_SUPPLY_CHARGE_COUNTER=", "POWER_SUPPLY_CHARGE_FULL="
+		"POWER_SUPPLY_CHARGE_COUNTER=", "POWER_SUPPLY_CHARGE_FULL=",
+		"POWER_SUPPLY_SOH="
 	};
+	const unsigned int values[] = { v->counter, v->full, v->pct };
 	struct bsm_out out = { buf, 0, cap };
 	char *row;
 	unsigned int seen = 0;
@@ -86,26 +89,34 @@ static inline int bsm_event(char *data, const struct bsm_values *v,
 	while ((row = strsep(&data, "\n")) != NULL) {
 		int i;
 
-		for (i = 0; i < 2; i++) {
+		for (i = 0; i < 3; i++) {
 			size_t n = strlen(keys[i]);
 			unsigned int old;
 
-			if (strncmp(row, keys[i], n))
+			if (!(required & (1U << i)) || strncmp(row, keys[i], n))
 				continue;
 			if ((seen & (1U << i)) || bsm_number(row + n, &old))
 				return -EINVAL;
 			seen |= 1U << i;
 			if (bsm_append(&out, keys[i]) ||
-			    bsm_uint(&out, i ? v->full : v->counter))
+			    bsm_uint(&out, values[i]))
 				return -EOVERFLOW;
 			break;
 		}
-		if (i == 2 && bsm_append(&out, row))
+		if (i == 3 && bsm_append(&out, row))
 			return -EOVERFLOW;
 		if (data && bsm_append(&out, "\n"))
 			return -EOVERFLOW;
 	}
-	return seen == 3 ? (int)out.len : -EINVAL;
+	if (matched)
+		*matched = seen;
+	return seen && (matched || seen == required) ? (int)out.len : -EINVAL;
+}
+
+static inline int bsm_event(char *data, const struct bsm_values *v,
+			    char *buf, size_t cap)
+{
+	return bsm_event_select(data, v, buf, cap, 3, NULL);
 }
 
 struct bsm_columns {

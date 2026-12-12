@@ -17,7 +17,7 @@ on:
 
 jobs:
   batsoh-test:
-    if: inputs.target == 'batsoh'
+    if: inputs.target == 'batsoh' || inputs.target == 'bridge'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,20 +26,27 @@ jobs:
           cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
             -fno-sanitize-recover=all scripts/test_batsoh.c -o "$RUNNER_TEMP/test_batsoh"
           "$RUNNER_TEMP/test_batsoh"
+          cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-sanitize-recover=all scripts/test_portable.c -o "$RUNNER_TEMP/test_portable"
+          cd "$RUNNER_TEMP"
+          ./test_portable
 
   bridge:
     if: inputs.target == 'bridge' || inputs.target == 'batsoh'
+    needs: batsoh-test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build arm64 Android telemetry bridge
         run: |
           set -eu
-          cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+          cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           mkdir -p bridge
           "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
-              -Wl,-z,relro,-z,now -o bridge/batsoh_bridge batsoh_bridge.c
+              -Wl,-z,relro,-z,now,-z,max-page-size=16384 -o bridge/batsoh_bridge batsoh_bridge.c
           cd bridge
+          readelf -lW batsoh_bridge | awk '$1=="LOAD"{n++; if ($NF!="0x4000") exit 1} END{if(!n)exit 1}'
+          if grep -aEq '/sys/kernel/batsoh|insmod|rmmod' batsoh_bridge; then exit 1; fi
           sha256sum batsoh_bridge > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -47,6 +54,7 @@ jobs:
           path: bridge/
 
   batsoh:
+    if: inputs.target == 'batsoh'
     needs: batsoh-test
     runs-on: ubuntu-latest
     container:

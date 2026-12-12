@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Temporary RMX5200 telemetry projection. No process injection or kernel hooks. */
+/* Portable ARM64 battery test view. Uses existing sysfs and FUSE only. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -23,37 +23,47 @@
 #include <time.h>
 #include <unistd.h>
 
-#define OP "/sys/devices/virtual/oplus_chg/battery/"
-#define PS "/sys/class/power_supply/battery/"
-#define MODEL "/sys/kernel/batsoh/"
+#include "batsoh_model.h"
+
 #define WORK "/dev/.batsoh-serve"
-#define PAGE 4096
-#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define PAGE 16384
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define SYSFS_TYPE 0x62656572
-#define FUSE_TYPE 0x65735546
-#define GROUPS 2
-#define FILES 9
-enum index_id { SOH, FCC, QMAX, RM, LOG, BCC, COUNTER, FULL, EVENT };
+enum index_id { SOH, FCC, QMAX, RM, LOG, BCC, COUNTER, FULL, EVENT, PS_SOH, FILES };
 static const char *const names[FILES] = {
     "battery_soh", "battery_fcc", "battery_qmax", "battery_rm",
-    "battery_log_content", "bcc_parms", "charge_counter", "charge_full", "uevent"
+    "battery_log_content", "bcc_parms", "charge_counter", "charge_full", "uevent", "soh"
 };
+static const char *const op_dirs[] = {
+    "/sys/devices/virtual/oplus_chg/battery", "/sys/class/oplus_chg/battery"
+};
+static const char *const ps_dirs[] = {
+    "/sys/class/power_supply/battery", "/sys/class/power_supply/Battery",
+    "/sys/class/power_supply/BAT0"
+};
+static const char *ps, *op;
+static unsigned int percent, design, event_keys;
+static struct bsm_columns columns;
+static int capacity_fd = -1;
+static int page_size;
+static int active, groups;
 struct endpoint {
     char path[PATH_MAX], context[160];
     struct stat st;
-    int origin;
+    int origin, group;
+    bool enabled, mounted;
 };
 struct channel {
     int fd;
     char dir[128], source[80], context[160];
+    bool mounted;
 };
 static struct endpoint files[FILES];
-static struct channel channels[GROUPS];
+static struct channel channels[FILES];
 static bool fixture;
 static volatile sig_atomic_t stop;
-static int refs[3];
 
-static int group_for(int id) { return id >= COUNTER; }
+static int group_for(int id) { return files[id].group; }
 static bool control(int id) { return id == EVENT || id == BCC; }
 static void stopping(int sig) { (void)sig; stop = 1; }
 static int fail(const char *where) {
@@ -103,48 +113,153 @@ static int read_text(int fd, char *buf, size_t size) {
     return (int)n;
 }
 
-static int payload(int id, char *buf) {
-    if (fixture) return snprintf(buf, PAGE, "test-%s\n", names[id]);
-    char path[128];
-    snprintf(path, sizeof(path), MODEL "%s", names[id]);
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    int n = read_text(fd, buf, PAGE);
-    int save = errno;
-    close(fd);
-    errno = save;
+static int original(int fd, char *buf, size_t cap) {
+    int f = reopen_origin(fd, O_RDONLY);
+    if (f < 0) return -1;
+    int n = read_text(f, buf, cap);
+    int saved = errno;
+    close(f);
+    errno = saved;
     return n;
+}
+
+static void chomp(char *s) {
+    size_t n = strlen(s);
+    while (n && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ')) s[--n] = 0;
+}
+static int uint_fd(int fd, unsigned *res) {
+    char text[48];
+    if (original(fd, text, sizeof(text)) < 0) return -1;
+    chomp(text);
+    if (bsm_number(text, res)) { errno = EINVAL; return -1; }
+    return 0;
+}
+
+static int read_from(const char *dir, const char *name, char *buf, size_t cap) {
+    if (!dir) { errno = ENOENT; return -1; }
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    int fd = open(path, O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd < 0) return -1;
+    int ret = read_text(fd, buf, cap);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    if (ret > 0) chomp(buf);
+    return ret;
+}
+
+static int uint_from(const char *dir, const char *name, unsigned *out) {
+    char text[64];
+    if (read_from(dir, name, text, sizeof(text)) < 0) return -1;
+    if (bsm_number(text, out)) { errno = EINVAL; return -1; }
+    return 0;
+}
+
+static int find_inputs(void) {
+    char text[64];
+    for (unsigned j = 0; j < ARRAY_SIZE(ps_dirs); ++j) {
+        if (read_from(ps_dirs[j], "capacity", text, sizeof(text)) >= 0) {
+            ps = ps_dirs[j];
+            break;
+        }
+    }
+    for (unsigned j = 0; j < ARRAY_SIZE(op_dirs); ++j) {
+        if (!access(op_dirs[j], F_OK)) { op = op_dirs[j]; break; }
+    }
+    if (!ps) { errno = ENODEV; return fail("battery capacity"); }
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/capacity", ps);
+    capacity_fd = open(path, O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    unsigned soc;
+    if (capacity_fd < 0 || uint_fd(capacity_fd, &soc) || soc > 100) {
+        errno = EINVAL;
+        return fail("battery capacity");
+    }
+    unsigned mah = 0, uah = 0;
+    bool has_op = !uint_from(op, "design_capacity", &mah) && mah >= 100 && mah <= 100000;
+    bool has_ps = !uint_from(ps, "charge_full_design", &uah) && uah >= 100000 && uah <= 100000000;
+    if (!has_op && !has_ps) { errno = EINVAL; return fail("design_capacity or charge_full_design"); }
+    if (has_op && has_ps && mah != uah / 1000)
+        fprintf(stderr, "design_capacity=%u mAh, charge_full_design=%u uAh; using power_supply\n", mah, uah);
+    design = has_ps ? uah / 1000 : mah;
+    fprintf(stderr, "power_supply=%s design=%u mAh capacity=%u%%\n", ps, design, soc);
+    return 0;
+}
+
+/* Render one complete snapshot so the model and both compound files use
+ * the same SOC. A failed acquisition is never published as a partial row. */
+struct frame {
+    char text[FILES][PAGE];
+    int size[FILES];
+};
+static struct frame frames[2];
+static int current;
+static int render(int id, const struct bsm_values *v, char *dst, bool probe) {
+    char raw[PAGE];
+    unsigned value = 0;
+    switch (id) {
+    case SOH: case PS_SOH: value = v->pct; break;
+    case FCC: value = v->fcc; break;
+    case QMAX: value = v->qmax; break;
+    case RM: value = v->rm; break;
+    case COUNTER: value = v->counter; break;
+    case FULL: value = v->full; break;
+    case LOG:
+        if (original(files[LOG].origin, raw, PAGE) < 0) return -EIO;
+        return bsm_csv(raw, v, &columns, 0, dst, PAGE);
+    case BCC: {
+        unsigned raw_qmax;
+        if (!files[QMAX].enabled || uint_fd(files[QMAX].origin, &raw_qmax) ||
+            original(files[BCC].origin, raw, PAGE) < 0) return -EINVAL;
+        return bsm_csv(raw, v, NULL, raw_qmax, dst, PAGE);
+    }
+    case EVENT: {
+        if (original(files[EVENT].origin, raw, PAGE) < 0) return -EIO;
+        unsigned keys = (files[COUNTER].enabled ? 1u : 0u) |
+                        (files[FULL].enabled ? 2u : 0u) |
+                        (files[PS_SOH].enabled ? 4u : 0u);
+        return bsm_event_select(raw, v, dst, PAGE, probe ? keys : event_keys,
+                                probe ? &event_keys : NULL);
+    }
+    default: return -EINVAL;
+    }
+    return snprintf(dst, PAGE, "%u\n", value);
 }
 
 static int feed(void) {
     if (fixture) return 0;
-    int fields[] = { refs[0], files[QMAX].origin, refs[1], files[LOG].origin,
-                     files[BCC].origin, files[EVENT].origin };
-    char frame[PAGE];
-    size_t used = 0;
-    for (unsigned i = 0; i < ARRAY_SIZE(fields); i++) {
-        if (used >= PAGE - 2) { errno = EOVERFLOW; return -1; }
-        int fd = reopen_origin(fields[i], O_RDONLY);
-        if (fd == -1) return -1;
-        int n = read_text(fd, frame + used, PAGE - used - 1);
-        int save = errno;
-        close(fd);
-        if (n < 0) { errno = save; return -1; }
-        used += (size_t)n;
-        if (frame[used-1] != '\n') frame[used++] = '\n';
+    struct frame *next = &frames[1-current];
+    unsigned soc;
+    struct bsm_values v;
+    if (uint_fd(capacity_fd, &soc) || bsm_calc(design, percent, soc, &v)) {
+        errno = ERANGE;
+        return -1;
     }
-    int fd = reopen_origin(refs[2], O_WRONLY);
-    if (fd < 0) return -1;
-    ssize_t sent = write(fd, frame, used);
-    int save = errno;
-    close(fd);
-    if (sent != (ssize_t)used) { errno = sent < 0 ? save : EIO; return -1; }
+    for (int id = 0; id < FILES; ++id) {
+        if (!files[id].enabled) continue;
+        int n = render(id, &v, next->text[id], false);
+        if (n <= 0 || n >= page_size) {
+            errno = n < 0 ? -n : EOVERFLOW;
+            return fail(names[id]);
+        }
+        next->size[id] = n;
+    }
+    current = 1-current;
     return 0;
 }
 
+static int payload(int id, char *buf) {
+    if (fixture) return snprintf(buf, PAGE, "test-%s\n", names[id]);
+    const struct frame *last = &frames[current];
+    int n = last->size[id];
+    memcpy(buf, last->text[id], (size_t)n);
+    return n;
+}
+
 static int forward_write(int id, uid_t uid, const void *data, size_t count) {
-    if (!control(id) || (uid && uid != files[id].st.st_uid)) return -EACCES;
-    if (count >= PAGE) return -E2BIG;
+    if (!control(id) || !(files[id].st.st_mode & 0200) || (uid && uid != files[id].st.st_uid)) return -EACCES;
+    if (count >= (size_t)page_size) return -E2BIG;
     int fd = reopen_origin(files[id].origin, O_WRONLY);
     if (fd < 0) return -errno;
     int result;
@@ -179,8 +294,8 @@ static void attr(struct fuse_attr *a, int id) {
     a->nlink = 1;
     a->uid = files[id].st.st_uid;
     a->gid = files[id].st.st_gid;
-    a->size = PAGE;
-    a->blksize = PAGE;
+    a->size = files[id].st.st_size;
+    a->blksize = (uint32_t)page_size;
 }
 
 static int serve(int g) {
@@ -196,7 +311,7 @@ static int serve(int g) {
 #define SEND(x) return reply(fd, h->unique, 0, &(x), sizeof(x))
 #define ERROR(x) return reply(fd, h->unique, -(x), NULL, 0)
 #define NEED(t) if (size < sizeof(struct t)) { ERROR(EINVAL); }
-    if (id >= 0 && group_for(id) != g) { ERROR(ENOENT); }
+    if (id >= 0 && (!files[id].enabled || group_for(id) != g)) { ERROR(ENOENT); }
     switch (h->opcode) {
     case FUSE_INIT: {
         NEED(fuse_init_in);
@@ -213,7 +328,7 @@ static int serve(int g) {
     case FUSE_LOOKUP: {
         if (h->nodeid != FUSE_ROOT_ID || !size || body[size-1]) { ERROR(EINVAL); }
         for (int i = 0; i < FILES; ++i) {
-            if (g != group_for(i) || strcmp(body, names[i])) continue;
+            if (!files[i].enabled || g != group_for(i) || strcmp(body, names[i])) continue;
             struct fuse_entry_out o = { .nodeid = (uint64_t)i + 2,
                                         .generation = 1, .entry_valid = 60, .attr_valid = 1 };
             attr(&o.attr, i);
@@ -287,8 +402,8 @@ static int one_frame(int fd) {
 }
 
 static int service(int heartbeat, pid_t supervisor) {
-    struct pollfd queue[GROUPS];
-    for (int i = 0; i < GROUPS; ++i)
+    struct pollfd queue[FILES];
+    for (int i = 0; i < groups; ++i)
         queue[i] = (struct pollfd){ .fd = channels[i].fd, .events = POLLIN };
     int64_t next = 0;
     while (!stop && getppid() == supervisor) {
@@ -296,10 +411,10 @@ static int service(int heartbeat, pid_t supervisor) {
             if (feed() || one_frame(heartbeat)) return fail("refresh");
             next = clock_ms() + 2000;
         }
-        int ready = poll(queue, GROUPS, 500);
+        int ready = poll(queue, groups, 500);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) return fail("poll fuse");
-        for (int i = 0; i < GROUPS; i++) {
+        for (int i = 0; i < groups; i++) {
             if (queue[i].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
             if ((queue[i].revents & POLLIN) && serve(i)) return fail("serve");
         }
@@ -307,50 +422,95 @@ static int service(int heartbeat, pid_t supervisor) {
     return 0;
 }
 
+static int ownership(const char *, const char *);
+
+static int prepare_endpoint(int id, const struct bsm_values *v) {
+    char candidate[PATH_MAX], text[PAGE];
+    const char *parent = id >= COUNTER ? ps : op;
+    struct endpoint *f = &files[id];
+    struct statfs fs;
+    if (!parent) return 0;
+    snprintf(candidate, sizeof(candidate), "%s/%s", parent, names[id]);
+    if (!realpath(candidate, f->path)) {
+        if (errno == ENOENT || errno == ENOTDIR) return 0;
+        return fail(candidate);
+    }
+    if (strncmp(f->path, "/sys/", 5) || strpbrk(f->path, " \t\n|\\") ||
+        ownership(f->path, "") != 0) {
+        errno = EBUSY;
+        return fail(candidate);
+    }
+    f->origin = open(f->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (f->origin < 0 || fstat(f->origin, &f->st) || fstatfs(f->origin, &fs) ||
+        fs.f_type != SYSFS_TYPE || !S_ISREG(f->st.st_mode) ||
+        !(f->st.st_mode & 0400) || label(f->path, f->context, sizeof(f->context)))
+        goto unsupported;
+    /* Only the two tested control types may be writable. */
+    if ((f->st.st_mode & 0222) && (!control(id) ||
+        (f->st.st_mode & 0777) != 0644 ||
+        (f->st.st_uid && !(id == BCC && f->st.st_uid == 1000))))
+        goto unsupported;
+    if (id == LOG && (read_from(op, "battery_log_head", text, PAGE) < 0 ||
+                      bsm_columns_from_header(text, &columns)))
+        goto unsupported;
+    if (id != LOG && id != EVENT && id != BCC) {
+        unsigned val;
+        if (uint_fd(f->origin, &val) || ((id == SOH || id == PS_SOH) && (!val || val > 100)) ||
+            ((id == FCC || id == QMAX || id == RM) && val > 200000))
+            goto unsupported;
+    }
+    int n = render(id, v, text, true);
+    if (n <= 0 || n >= page_size) goto unsupported;
+    int g = 0;
+    while (g < groups && strcmp(channels[g].context, f->context)) ++g;
+    if (g == groups) {
+        strcpy(channels[g].context, f->context);
+        groups++;
+    }
+    f->group = g;
+    f->enabled = true;
+    ++active;
+    return 1;
+unsupported:
+    if (f->origin >= 0) close(f->origin);
+    f->origin = -1;
+    fprintf(stderr, "skip %s: unsupported format, units or permissions\n", names[id]);
+    return 0;
+}
+
 static int prepare(void) {
-    for (int i = 0; i < FILES; ++i) {
-        struct endpoint *f = &files[i];
-        int g = group_for(i);
-        char path[128];
-        snprintf(path, sizeof(path), "%s%s", g ? PS : OP, names[i]);
-        if (!realpath(path, f->path)) return fail(path);
-        f->origin = open(f->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        struct statfs fs;
-        if (f->origin < 0 || fstat(f->origin, &f->st) || fstatfs(f->origin, &fs)
-            || label(f->path, f->context, sizeof(f->context))) return fail(path);
-        if (fs.f_type != SYSFS_TYPE || !S_ISREG(f->st.st_mode) ||
-            (f->st.st_mode & 0777) != (control(i) ? 0644 : 0444) ||
-            (control(i) && f->st.st_uid != (i == BCC ? 1000U : 0U))) {
-            errno = EBUSY;
-            return fail(path);
-        }
-        if (!*channels[g].context)
-            strcpy(channels[g].context, f->context);
-        if (strcmp(channels[g].context, f->context)) {
-            errno = EACCES;
-            return fail("mismatched labels");
-        }
-        if (fixture) {
-            /* In fixture mode target regular files only. Never open a
-             * physical control for writing, even for a positive test. */
+    struct bsm_values v;
+    if (find_inputs() || bsm_calc(design, percent, 50, &v)) return -1;
+    /* Detect scalar attributes before compound views. */
+    const int order[] = {SOH, FCC, QMAX, RM, COUNTER, FULL, PS_SOH, LOG, EVENT, BCC};
+    for (unsigned i = 0; i < ARRAY_SIZE(order); ++i)
+        if (prepare_endpoint(order[i], &v) < 0) return -1;
+    if (!files[SOH].enabled && !files[PS_SOH].enabled &&
+        !files[FCC].enabled && !files[FULL].enabled) {
+        errno = ENOTSUP;
+        return fail("no supported health or full-capacity node");
+    }
+    if (fixture) {
+        for (int id = 0; id < FILES; id++) {
+            struct endpoint *f = &files[id];
+            if (!f->enabled) continue;
             close(f->origin);
-            snprintf(f->path, sizeof(f->path), WORK "/fixture-%s", names[i]);
+            snprintf(f->path, sizeof(f->path), WORK "/fixture-%s", names[id]);
             f->origin = open(f->path, O_CREAT|O_EXCL|O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0600);
             if (f->origin < 0 || fchown(f->origin, f->st.st_uid, f->st.st_gid) ||
                 fchmod(f->origin, f->st.st_mode & 0777) ||
                 fstat(f->origin, &f->st)) return fail("fixture");
         }
     }
-    if (fixture) return 0;
-    refs[0] = open(OP "design_capacity", O_RDONLY | O_CLOEXEC);
-    refs[1] = open(OP "battery_log_head", O_RDONLY | O_CLOEXEC);
-    refs[2] = open(MODEL "sample", O_WRONLY | O_CLOEXEC);
-    for (size_t i = 0; i < ARRAY_SIZE(refs); ++i)
-        if (refs[i] < 0) return fail("model inputs");
-    if (feed()) return fail("initial frame");
+    if (feed()) return fail("initial sample");
+    return 0;
+}
+
+static int report_targets(FILE *fp) {
     for (int i = 0; i < FILES; ++i) {
-        char buf[PAGE];
-        if (payload(i, buf) <= 0) return fail(names[i]);
+        if (!files[i].enabled) continue;
+        if (fprintf(fp, "%s|%s|%d\n", names[i], files[i].path, group_for(i)) < 0)
+            return -1;
     }
     return 0;
 }
@@ -368,6 +528,7 @@ static int setup_channel(int g) {
         ch->fd, ch->context);
     if (mount(ch->source, ch->dir, "fuse", MS_NODEV|MS_NOSUID|MS_NOEXEC, opts))
         return fail("mount fuse");
+    ch->mounted = true;
     return 0;
 }
 
@@ -393,6 +554,7 @@ static int ownership(const char *path, const char *source) {
 
 static int install_files(void) {
     for (int i = 0; i < FILES; ++i) {
+        if (!files[i].enabled) continue;
         const struct channel *ch = &channels[group_for(i)];
         const struct endpoint *target = &files[i];
         char path[256], context[160];
@@ -410,6 +572,7 @@ static int install_files(void) {
             return -1;
         }
         if (mount(path, target->path, NULL, MS_BIND, NULL)) return fail(target->path);
+        files[i].mounted = true;
         if (ownership(target->path, ch->source) != 1) return fail("unconfirmed bind");
         char buf[PAGE];
         int fd = open(target->path, O_RDONLY | O_CLOEXEC);
@@ -421,7 +584,7 @@ static int install_files(void) {
 
 static int verify_fixtures(void) {
     for (int i = 0; i < FILES; ++i) {
-        if (!control(i)) continue;
+        if (!files[i].enabled || !control(i) || !(files[i].st.st_mode & 0200)) continue;
         struct statfs fs;
         if (fstatfs(files[i].origin, &fs) || fs.f_type == SYSFS_TYPE ||
             strncmp(files[i].path, WORK "/fixture-", strlen(WORK "/fixture-"))) return -1;
@@ -451,18 +614,19 @@ static int detach(const char *path, const char *source) {
 static int cleanup(void) {
     int rc = 0;
     for (int i = FILES-1; i >= 0; --i) {
-        if (detach(files[i].path, channels[group_for(i)].source)) rc = -1;
+        if (files[i].mounted && detach(files[i].path, channels[group_for(i)].source)) rc = -1;
     }
-    for (int i = GROUPS-1; i >= 0; --i) {
-        if (detach(channels[i].dir, channels[i].source)) rc = -1;
+    for (int i = groups-1; i >= 0; --i) {
+        if (channels[i].mounted && detach(channels[i].dir, channels[i].source)) rc = -1;
     }
     return rc;
 }
 
 static void remove_work(void) {
     unlink(WORK "/ready");
+    unlink(WORK "/targets");
     unlink(WORK "/stop");
-    for (int g = 0; g < GROUPS; ++g)
+    for (int g = 0; g < groups; ++g)
         if (*channels[g].dir) rmdir(channels[g].dir);
     if (fixture) {
         for (int i = 0; i < FILES; ++i) {
@@ -477,11 +641,13 @@ static int supervise(int heartbeat, pid_t child) {
     int rc = install_files();
     if (!rc && fixture) rc = verify_fixtures();
     if (!rc) {
+        FILE *list = fopen(WORK "/targets", "wxe");
+        if (!list || report_targets(list) || fclose(list)) return fail("targets");
         int fd = open(WORK "/ready", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd < 0) return fail("ready");
-        dprintf(fd, "%d %d\n", (int)getpid(), (int)child);
+        dprintf(fd, "%d %d %d\n", (int)getpid(), (int)child, active);
         close(fd);
-        fprintf(stderr, "batsoh: nine files active\n");
+        fprintf(stderr, "batsoh: %d files active\n", active);
     }
     int64_t last = clock_ms();
     if (rc) return rc;
@@ -507,12 +673,24 @@ static int supervise(int heartbeat, pid_t child) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || (strcmp(argv[1], "run") && strcmp(argv[1], "fixture"))) {
-        fprintf(stderr, "usage: %s fixture|run\n", argv[0]);
+    if (argc < 2 || argc > 3 || (strcmp(argv[1], "run") && strcmp(argv[1], "fixture") && strcmp(argv[1], "probe"))) {
+        fprintf(stderr, "usage: %s run <1..100> | fixture | probe\n", argv[0]);
         return 2;
     }
+    page_size = (int)sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || page_size > PAGE) return fail("page size");
     fixture = !strcmp(argv[1], "fixture");
+    percent = 75;
+    if (!strcmp(argv[1], "run") && (argc != 3 || bsm_number(argv[2], &percent) ||
+                                    percent < 1 || percent > 100)) return 2;
     if (getuid() || geteuid()) return 1;
+    if (!strcmp(argv[1], "probe")) {
+        if (prepare()) return 1;
+        if (report_targets(stdout)) return 1;
+        fprintf(stderr, "available=%d labels=%d fuse=%s\n", active, groups,
+                access("/dev/fuse", R_OK|W_OK) ? "unavailable" : "available");
+        return access("/dev/fuse", R_OK|W_OK) ? 1 : 0;
+    }
     umask(077);
     if (mkdir(WORK, 0700)) return fail(WORK);
     signal(SIGINT, stopping);
@@ -524,7 +702,7 @@ int main(int argc, char **argv) {
     pid_t child = -1;
     if (prepare()) goto out;
     if (pipe2(pipefd, O_CLOEXEC)) goto out;
-    for (int i = 0; i < GROUPS; ++i)
+    for (int i = 0; i < groups; ++i)
         if (setup_channel(i)) goto out;
     pid_t parent = getpid();
     child = fork();
@@ -536,7 +714,7 @@ int main(int argc, char **argv) {
         _exit(failcode ? 1 : 0);
     }
     close(pipefd[1]);
-    for (int i = 0; i < GROUPS; ++i) close(channels[i].fd);
+    for (int i = 0; i < groups; ++i) close(channels[i].fd);
     rc = supervise(pipefd[0], child) ? 1 : 0;
 out:
     if (!cleanup()) remove_work();
