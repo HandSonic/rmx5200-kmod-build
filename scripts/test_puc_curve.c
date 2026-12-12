@@ -33,6 +33,52 @@ static bool ladder_force, ladder_probe;
 
 typedef u32 step[5];
 
+#ifdef REPLAY_CAPTURE
+/* Run the callback on a private copy of each device-tree property. */
+int main(void)
+{
+	step rows[PUC_MAXROWS], original[PUC_MAXROWS], first_pass[PUC_MAXROWS];
+	unsigned int id, num;
+	int fields;
+
+	while ((fields = scanf("%u %u", &id, &num)) == 2) {
+		if (!num || num > PUC_MAXROWS)
+			return 2;
+		for (unsigned int i = 0; i < num; i++) {
+			for (int j = 0; j < 5; j++) {
+				if (scanf("%u", &rows[i][j]) != 1)
+					return 2;
+			}
+		}
+		struct { step *rows; u32 num; } desc = {rows, num};
+		unsigned long curve = (unsigned long)&desc;
+		struct pt_regs regs = {{(unsigned long)&curve}};
+		int restored, skipped, rc;
+		unsigned long first_skip;
+		size_t bytes = num * sizeof(step);
+		memcpy(original, rows, bytes);
+		puc_patch = 0;
+		ladder_hook = 1;
+		rc = puc_pre(NULL, &regs);
+		memcpy(first_pass, rows, bytes);
+		int count = puc_patch;
+		for (int pass = 0; pass < 2; pass++) {
+			if (puc_pre(NULL, &regs) != rc || puc_patch != count ||
+			    memcmp(first_pass, rows, bytes) || puc_poisoned)
+				return 3;
+		}
+		ladder_hook = 0;
+		puc_restore_all_locked(&restored, &skipped, &first_skip);
+		if (restored != count || skipped || puc_saved_n || memcmp(rows, original, bytes))
+			return 4;
+		printf("%u %d %d %d", id, rc, count, restored);
+		for (unsigned int i = 0; i < num; i++)
+			printf(" %u/%u", first_pass[i][1], first_pass[i][2]);
+		putchar('\n');
+	}
+	return fields == EOF && !ferror(stdin) ? 0 : 2;
+}
+#else
 static void replay(step *rows, u32 num, bool taper)
 {
 	struct { step *rows; u32 num; } desc = {rows, num};
@@ -108,3 +154,4 @@ int main(void)
 	puts("PASS: 21/22-row taper, alternate timer/tail, short curve, hook off, repeated calls and restore");
 	return 0;
 }
+#endif
