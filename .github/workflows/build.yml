@@ -10,7 +10,18 @@ on:
     branches: [main]
 
 jobs:
+  batsoh-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate battery calculations and text formats
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-sanitize-recover=all scripts/test_batsoh.c -o "$RUNNER_TEMP/test_batsoh"
+          "$RUNNER_TEMP/test_batsoh"
+
   build:
+    needs: batsoh-test
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ylarod/ddk-min:android16-6.12-20260828
@@ -37,7 +48,7 @@ jobs:
           apk add --no-cache py3-pyelftools || \
           (apt-get update -qq && apt-get install -y -qq python3-pyelftools)
 
-      - name: Build cvchg.ko and uv2800.ko
+      - name: Build cvchg.ko, uv2800.ko and batsoh.ko
         run: |
           set -eu
           K=${KDIR:-/opt/ddk/kdir/android16-6.12}
@@ -47,11 +58,14 @@ jobs:
           OUT="$GITHUB_WORKSPACE/out"
           rm -rf "$OUT"
           mkdir -p "$OUT"
-          for m in cvchg uv2800; do
+          for m in batsoh cvchg uv2800; do
             echo "===== $m ====="
             rm -rf "/tmp/$m"
             mkdir -p "/tmp/$m"
             cp "$GITHUB_WORKSPACE/$m.c" "/tmp/$m/"
+            if [ "$m" = batsoh ]; then
+              cp "$GITHUB_WORKSPACE/batsoh_model.h" "/tmp/$m/"
+            fi
             echo "obj-m += $m.o" > "/tmp/$m/Makefile"
             make -C "$K" M="/tmp/$m" CC=clang modules
             cp "/tmp/$m/$m.ko" "$OUT/" || { echo "no $m.ko produced"; exit 1; }
@@ -74,6 +88,27 @@ jobs:
           ls -l "$GITHUB_WORKSPACE/out"/*.ko
           python3 "$GITHUB_WORKSPACE/scripts/verify_ko.py" \
             "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/scripts/expected_crc.json" || true
+
+      - name: Verify battery module against DDK symbol versions
+        run: |
+          set -eu
+          cd "$GITHUB_WORKSPACE/scripts"
+          python3 - <<'PY'
+          from pathlib import Path
+          from verify_ko import versions
+          out = Path('../out')
+          required = versions(out / 'batsoh.ko')
+          symbols = {r[1]:int(r[0],16) for r in
+                     (line.split() for line in (out / 'Module.symvers').read_text().splitlines()) if r}
+          for name, crc in required.items():
+              if symbols.get(name) != crc:
+                  raise SystemExit(f'batsoh: incompatible {name}')
+          if not {'module_layout', 'sysfs_create_group', 'kernel_read'} <= required.keys():
+              raise SystemExit('batsoh: expected symbol versions missing')
+          print(f'PASS: {len(required)} kernel symbol versions')
+          PY
+          cd "$GITHUB_WORKSPACE/out"
+          sha256sum batsoh.ko > batsoh.ko.sha256
 
       - name: Upload modules
         uses: actions/upload-artifact@v4
