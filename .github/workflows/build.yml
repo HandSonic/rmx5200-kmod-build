@@ -11,7 +11,7 @@ on:
         description: Build target
         type: choice
         default: original
-        options: [original, batsoh]
+        options: [original, batsoh, bridge]
   push:
     branches: [main]
 
@@ -26,6 +26,25 @@ jobs:
           cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
             -fno-sanitize-recover=all scripts/test_batsoh.c -o "$RUNNER_TEMP/test_batsoh"
           "$RUNNER_TEMP/test_batsoh"
+
+  bridge:
+    if: inputs.target == 'bridge' || inputs.target == 'batsoh'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64 Android telemetry bridge
+        run: |
+          set -eu
+          cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+          mkdir -p bridge
+          "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
+              -Wl,-z,relro,-z,now -o bridge/batsoh_bridge batsoh_bridge.c
+          cd bridge
+          sha256sum batsoh_bridge > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: batsoh-bridge
+          path: bridge/
 
   batsoh:
     needs: batsoh-test
@@ -47,7 +66,7 @@ jobs:
           if-no-files-found: error
 
   build:
-    if: inputs.target != 'batsoh'
+    if: inputs.target != 'batsoh' && inputs.target != 'bridge'
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ylarod/ddk-min:android16-6.12-20260828
