@@ -32,6 +32,7 @@ llvm-readelf -SW out/batsoh.ko | grep -E '__versions|__version_ext|this_module'
 python3 scripts/check_batsoh.py out scripts/expected_crc.json
 sh -n scripts/sample_batsoh.sh
 sh -n scripts/check_batsoh.sh
-cp scripts/sample_batsoh.sh scripts/check_batsoh.sh "$root/out/"
+sh -n scripts/test_device.sh
+cp scripts/sample_batsoh.sh scripts/check_batsoh.sh scripts/test_device.sh BATSOH.md "$root/out/"
 cd "$root/out"
-sha256sum batsoh.ko sample_batsoh.sh check_batsoh.sh > SHA256SUMS
+sha256sum batsoh.ko sample_batsoh.sh check_batsoh.sh test_device.sh > SHA256SUMS
