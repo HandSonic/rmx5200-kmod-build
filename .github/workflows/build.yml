@@ -6,11 +6,18 @@ name: build
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Build target
+        type: choice
+        default: original
+        options: [original, batsoh]
   push:
     branches: [main]
 
 jobs:
   batsoh-test:
+    if: inputs.target == 'batsoh'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,8 +27,47 @@ jobs:
             -fno-sanitize-recover=all scripts/test_batsoh.c -o "$RUNNER_TEMP/test_batsoh"
           "$RUNNER_TEMP/test_batsoh"
 
-  build:
+  batsoh:
     needs: batsoh-test
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android16-6.12-20260313
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the independent telemetry model
+        run: |
+          set -eu
+          K=${KDIR:-/opt/ddk/kdir/android16-6.12}
+          test -s "$K/Module.symvers"
+          mkdir -p /tmp/batsoh out
+          cp batsoh.c batsoh_model.h /tmp/batsoh/
+          printf 'obj-m += batsoh.o\n' > /tmp/batsoh/Makefile
+          grep -E '[[:space:]](module_layout|kmalloc_caches|sysfs_create_group|sysfs_remove_group|__kmalloc_cache_noprof)[[:space:]]' "$K/Module.symvers"
+          make -C "$K" M=/tmp/batsoh CC=clang modules
+          cp /tmp/batsoh/batsoh.ko "$K/Module.symvers" out/
+          strings out/batsoh.ko | grep '^vermagic='
+          llvm-readelf -SW out/batsoh.ko | grep -E '__versions|__version_ext|this_module'
+          S=/opt/ddk/src/android16-6.12/scripts/mod
+          if [ -e "$S/modpost.c" ]; then
+            ls -l "$S" "$K/scripts/mod"
+            sed -n '1834,1928p' "$S/modpost.c"
+          fi
+      - name: Check module symbol versions
+        run: |
+          set -eu
+          python3 -m pip install --quiet pyelftools || (apt-get update -qq && apt-get install -y -qq python3-pyelftools)
+          python3 scripts/check_batsoh.py out scripts/expected_crc.json
+          cd out
+          sha256sum batsoh.ko > batsoh.ko.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batsoh-rmx5200
+          path: out/
+          if-no-files-found: error
+
+  build:
+    if: inputs.target != 'batsoh'
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ylarod/ddk-min:android16-6.12-20260828
@@ -48,7 +94,7 @@ jobs:
           apk add --no-cache py3-pyelftools || \
           (apt-get update -qq && apt-get install -y -qq python3-pyelftools)
 
-      - name: Build cvchg.ko, uv2800.ko and batsoh.ko
+      - name: Build cvchg.ko and uv2800.ko
         run: |
           set -eu
           K=${KDIR:-/opt/ddk/kdir/android16-6.12}
@@ -58,24 +104,13 @@ jobs:
           OUT="$GITHUB_WORKSPACE/out"
           rm -rf "$OUT"
           mkdir -p "$OUT"
-          for m in batsoh cvchg uv2800; do
+          for m in cvchg uv2800; do
             echo "===== $m ====="
             rm -rf "/tmp/$m"
             mkdir -p "/tmp/$m"
             cp "$GITHUB_WORKSPACE/$m.c" "/tmp/$m/"
-            if [ "$m" = batsoh ]; then
-              cp "$GITHUB_WORKSPACE/batsoh_model.h" "/tmp/$m/"
-            fi
             echo "obj-m += $m.o" > "/tmp/$m/Makefile"
-            if [ "$m" = batsoh ]; then
-              make -C "$K" M="/tmp/$m" CC=clang V=1 modules
-              llvm-nm -u /tmp/batsoh/batsoh.o
-              cat /tmp/batsoh/batsoh.mod.c
-              grep -n -e symvers -e MODVERSIONS -e modpost /opt/ddk/src/android16-6.12/scripts/Makefile.modpost || true
-              grep -n -e 'modversions' -e 'no symbol' -e 'symvers' /opt/ddk/src/android16-6.12/scripts/mod/modpost.c || true
-            else
-              make -C "$K" M="/tmp/$m" CC=clang modules
-            fi
+            make -C "$K" M="/tmp/$m" CC=clang modules
             cp "/tmp/$m/$m.ko" "$OUT/" || { echo "no $m.ko produced"; exit 1; }
           done
           cp "$K/Module.symvers" "$OUT/"
@@ -96,28 +131,6 @@ jobs:
           ls -l "$GITHUB_WORKSPACE/out"/*.ko
           python3 "$GITHUB_WORKSPACE/scripts/verify_ko.py" \
             "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/scripts/expected_crc.json" || true
-
-      - name: Verify battery module against DDK symbol versions
-        run: |
-          set -eu
-          cd "$GITHUB_WORKSPACE/scripts"
-          python3 - <<'PY'
-          from pathlib import Path
-          from verify_ko import versions
-          out = Path('../out')
-          required = versions(out / 'batsoh.ko')
-          symbols = {r[1]:int(r[0],16) for r in
-                     (line.split() for line in (out / 'Module.symvers').read_text().splitlines()) if r}
-          for name, crc in required.items():
-              if symbols.get(name) != crc:
-                  raise SystemExit(f'batsoh: incompatible {name}')
-          if not {'module_layout', 'sysfs_create_group', 'kernel_read'} <= required.keys():
-              print('Symbols with CRCs:', sorted(required))
-              raise SystemExit('batsoh: expected symbol versions missing')
-          print(f'PASS: {len(required)} kernel symbol versions')
-          PY
-          cd "$GITHUB_WORKSPACE/out"
-          sha256sum batsoh.ko > batsoh.ko.sha256
 
       - name: Upload modules
         uses: actions/upload-artifact@v4
