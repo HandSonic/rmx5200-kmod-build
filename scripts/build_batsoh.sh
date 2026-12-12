@@ -19,15 +19,19 @@ cp batsoh.c batsoh_model.h "$module/"
 printf 'obj-m += batsoh.o\n' > "$module/Makefile"
 clang --version
 export ARCH=arm64 LLVM=1 LLVM_IAS=1
+export CLANG_PATH="$(command -v clang)"
+python3 scripts/batsoh_kmi.py "$src/gki/aarch64/abi.stg" "$KDIR/Module.symvers" "$out/Module.symvers"
 make -s -C "$src" O="$out" olddefconfig
 make -s -C "$src" O="$out" -j4 modules_prepare
 cat "$out/include/config/kernel.release"
 "$src/scripts/diffconfig" kconfig "$out/.config" || true
-python3 scripts/batsoh_kmi.py "$src/gki/aarch64/abi.stg" "$KDIR/Module.symvers" "$out/Module.symvers"
 make -C "$src" O="$out" M="$module" -j4 modules
 cp "$module/batsoh.ko" "$out/Module.symvers" "$root/out/"
 strings out/batsoh.ko | grep '^vermagic='
 llvm-readelf -SW out/batsoh.ko | grep -E '__versions|__version_ext|this_module'
 python3 scripts/check_batsoh.py out scripts/expected_crc.json
+sh -n scripts/sample_batsoh.sh
+sh -n scripts/check_batsoh.sh
+cp scripts/sample_batsoh.sh scripts/check_batsoh.sh "$root/out/"
 cd "$root/out"
-sha256sum batsoh.ko > batsoh.ko.sha256
+sha256sum batsoh.ko sample_batsoh.sh check_batsoh.sh > SHA256SUMS
