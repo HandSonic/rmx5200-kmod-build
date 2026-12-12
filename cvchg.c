@@ -4,9 +4,8 @@
  *
  * 四个运行期可逆机制（都在厂商驱动 oplus_chg_v2.ko 内，零硬编码偏移、停用/卸载原子还原）：
  *
- *  A) 阶梯末档改写 kprobe（puc_strategy_get_data 的 v2 实现）
- *     把三方 PPS/UFCS 充电曲线末档的 target_vbat 从 4500mV 抬到 ladder_vbat(默认 4570)，
- *     避免策略在 4500 就 curve exit 掉回 5V。
+ *  A) 阶梯电流 kprobe（puc_strategy_get_data 的 v2 实现）
+ *     仅对完整匹配的 RMX5200 常温 UFCS 表改写电流，保留原厂电压和退出条件。
  *     ∵ 该函数有两份同名 LOCAL 实现、且 delta/结构偏移每个小版本都不同，
  *     故用「puc2_strategy_register 锚点自定位 + 指纹校验」在加载时动态解析，而非硬编码。
  *
@@ -286,21 +285,21 @@ MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
 
 /* ============================================================================
  * 阶梯表运行期改写参数（见下方 puc_kp）
- *   ladder_hook  1 = 允许改写阶梯电流和末档 target_vbat（由 cvchg.sh 在 ENGAGE 后开启）
- *   ufcs_early_ibus_ma  RMX5200 指定常温表的前段电流，0 沿用首档；仅在加载时设置
- *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；强制校验 4400..4600）
- *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
+ *   ladder_hook  1 = 允许匹配表的电流改写
+ *   ufcs_early_ibus_ma  仅在加载时显式设置，默认不改 silicon_p_dodge
+ *   ladder_vbat  兼容旧版服务的参数，保留读写回显，不修改电压
+ *   ladder_probe 1 = 打印一次曲线，不影响 ladder_hook 状态
  * ==========================================================================*/
 static int puc_hook_set(const char *val, const struct kernel_param *kp);
 static int puc_hook_get(char *buf, const struct kernel_param *kp);
 static const struct kernel_param_ops puc_hook_ops = { .set = puc_hook_set, .get = puc_hook_get };
 static int ladder_hook;   /* 0/1 */
 module_param_cb(ladder_hook, &puc_hook_ops, &ladder_hook, 0644);
-MODULE_PARM_DESC(ladder_hook, "1 = allow curve current and last-row voltage rewrites; 0 = disable and restore (default 0)");
+MODULE_PARM_DESC(ladder_hook, "1 = allow matched UFCS current edits; 0 = disable and restore (default)");
 
 static int ufcs_early_ibus_ma;
 module_param(ufcs_early_ibus_ma, int, 0444);
-MODULE_PARM_DESC(ufcs_early_ibus_ma, "RMX5200 normal UFCS 9.1A curves only: 0 = use first row, or 9100..10900 mA in 50 mA steps");
+MODULE_PARM_DESC(ufcs_early_ibus_ma, "RMX5200 normal 9.1A UFCS only: 0 = unchanged, or 9100..10900 mA in 50 mA steps");
 
 static int ladder_vbat = 4570;
 
@@ -329,7 +328,7 @@ static const struct kernel_param_ops ladder_vbat_ops = {
 	.get = ladder_vbat_get,
 };
 module_param_cb(ladder_vbat, &ladder_vbat_ops, &ladder_vbat, 0644);
-MODULE_PARM_DESC(ladder_vbat, "target mV for last level (4400..4600, default 4570)");
+MODULE_PARM_DESC(ladder_vbat, "legacy setting for service compatibility, no voltage writes");
 
 static bool ladder_probe;
 module_param(ladder_probe, bool, 0644);
@@ -351,8 +350,7 @@ MODULE_PARM_DESC(ladder_force, "1 = ignore poison and patch anyway (debug only)"
  *   row[3](+0x0c) = flags（bit0=1 标示末档）
  *   推进条件：vbat > row[cur].target_vbat -> cur++；cur >= num -> "curve exit"
  *
- * 所以"改表"= 把**最后一行的 target_vbat** 抬高至 ladder_vbat（默认 4570mV）：
- *   index 到 num-1 就停住，不再越界 -> 不打印 curve exit -> PPS/UFCS 不退。
+ * 末档、温区和未知曲线保留原值，不能从首档电流推断其余档位的适用范围。
  *
  * 定位方式：默认通过全局唯一锚点 puc2_strategy_register 动态解析 copy2 入口地址与 g_desc_off；
  *   仅在显式传入加载参数 ladder_dup_delta (>0) 时走 symbol_name + offset 手工兜底。
@@ -881,11 +879,8 @@ static bool puc_normal_row_matches(u32 num, u32 level, const u32 *row)
 		return row[1] == 4570 && row[2] == (num == 21 ? 1700 : 1100);
 	if (level == ARRAY_SIZE(common))
 		return row[1] == 4560 && row[2] == 1500;
-	if (row[1] != common[level].vbat)
-		return false;
-	/* 重入时可同时看到已写入档和待写入档。 */
-	return row[2] == common[level].ibus ||
-	       (level < 13 && row[2] == puc_normal_ibus(level));
+	/* 已改写或部分匹配的表无需再写。只认完整原表。 */
+	return row[1] == common[level].vbat && row[2] == common[level].ibus;
 }
 
 /* 读路径统一经 puc_rd 逐行校验（仅占 20B 栈帧，避免在 kprobe 栈上分配 640B 数组），
@@ -895,7 +890,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	unsigned long puc = (unsigned long)regs->regs[0];
 	unsigned long desc, rows;
 	u32 num, prev_vbat = 0, row[5];
-	int want, i, early_count = 0;
+	int i, early_count = 0;
 	bool normal_curve = true;
 
 	if (!READ_ONCE(ladder_hook) || !kaddr_valid(puc) || (puc & 7))
@@ -947,9 +942,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (row[3] == 0)
 		return puc_skip(6, "last exit not set", num, row[3]);
 
-	want = READ_ONCE(ladder_vbat);
 	puc_rd(row, (const void *)rows, PUC_ROW_SZ);
-	prev_vbat = puc_rd_u32((const void *)(rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT));
 	if (row[0] == 0 || row[0] > 11000 || row[2] == 0 || row[2] > 11000)
 		return puc_skip(7, "first-step bus range", num, row[0]);
 
@@ -974,77 +967,56 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		}
 	}
 
-	/* 匹配的常温表仅在越过第 10 档后分段回落，其余表沿用原策略。 */
-	for (i = 0; i < (int)num - 1; i++) {
-		unsigned long a = rows + (unsigned long)i * PUC_ROW_SZ + PUC_ROW_IBUS;
+	/* 未匹配表（含温区表和 PPS）保持原样。 */
+	if (normal_curve) {
 		unsigned long flags;
-		u32 cur_ibus, max_ibus;
-		bool did_patch = false;
-		bool table_full = false;
-
-		puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
-		if ((int)row[1] >= 4560 || (int)row[3] != 0)
-			continue;
-		cur_ibus = row[2];
-		max_ibus = normal_curve ? puc_normal_ibus(i) :
-			puc_rd_u32((const void *)(rows + PUC_ROW_IBUS));
-		if (cur_ibus >= max_ibus)
-			continue;
+		u32 old[12], mv[12];
+		bool full = false, applied = false;
 
 		puc_lock(&flags);
-		if (READ_ONCE(ladder_hook) &&
-		    (!atomic_read(&puc_poisoned) || READ_ONCE(ladder_force))) {
-			u32 live_ibus = puc_rd_u32((const void *)a);
-
-			if (live_ibus == cur_ibus) {
-				if (puc_save_orig_locked(a, live_ibus, max_ibus)) {
-					WRITE_ONCE(*(u32 *)a, max_ibus);
-					did_patch = true;
-				} else {
-					table_full = true;
-				}
+		if (!READ_ONCE(ladder_hook) || atomic_read(&puc_poisoned) ||
+		    puc_rd_u64((const void *)(puc + g_desc_off)) != desc ||
+		    puc_rd_u64((const void *)desc) != rows ||
+		    puc_rd_u32((const void *)(desc + 8)) != num)
+			goto out_unlock;
+		for (i = 0; i < (int)num; i++) {
+			puc_rd(row, (const void *)(rows + i * PUC_ROW_SZ), PUC_ROW_SZ);
+			if (!puc_normal_row_matches(num, i, row))
+				goto out_unlock;
+			if (i >= 1 && i <= (int)ARRAY_SIZE(old)) {
+				old[i - 1] = row[2];
+				mv[i - 1] = row[1];
 			}
 		}
-		puc_unlock(flags);
 
-		if (table_full)
-			puc_poison("save table full");
-		if (did_patch) {
-			atomic_inc(&puc_patch);
-			pr_info("cvchg: puc row[%d] ibus %u -> %u (vbat=%u)\n",
-				i, cur_ibus, max_ibus, row[1]);
+		/* 先为整组留足还原空间，写入期间不释放锁。 */
+		if (PUC_MAXSAVE - puc_saved_n < (int)ARRAY_SIZE(old)) {
+			full = true;
+			goto out_unlock;
 		}
-	}
+		for (i = 1; i <= (int)ARRAY_SIZE(old); i++) {
+			unsigned long a = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
 
-	/* 末档抬 target_vbat（解除 curve exit）：二次检查 ladder_hook + 保存原值 + 写入同一把锁 */
-	if (prev_vbat >= 4000 && want >= 4400 && want > (int)prev_vbat && want <= 4600) {
-		unsigned long a = rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
-		unsigned long flags;
-		u32 cur_vbat = prev_vbat;
-		bool did_patch = false;
-		bool table_full = false;
-
-		puc_lock(&flags);
-		if (READ_ONCE(ladder_hook) &&
-		    (!atomic_read(&puc_poisoned) || READ_ONCE(ladder_force))) {
-			cur_vbat = puc_rd_u32((const void *)a);
-			if (cur_vbat >= 4000 && want > (int)cur_vbat && want <= 4600) {
-				if (puc_save_orig_locked(a, cur_vbat, (u32)want)) {
-					WRITE_ONCE(*(u32 *)a, (u32)want);
-					did_patch = true;
-				} else {
-					table_full = true;
-				}
+			if (!puc_save_orig_locked(a, old[i - 1], puc_normal_ibus(i))) {
+				full = true;
+				goto out_unlock;
 			}
 		}
-		puc_unlock(flags);
+		for (i = 1; i <= (int)ARRAY_SIZE(old); i++) {
+			unsigned long a = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
 
-		if (table_full)
+			WRITE_ONCE(*(u32 *)a, puc_normal_ibus(i));
+		}
+		atomic_add(ARRAY_SIZE(old), &puc_patch);
+		applied = true;
+out_unlock:
+		puc_unlock(flags);
+		if (full)
 			puc_poison("save table full");
-		if (did_patch) {
-			atomic_inc(&puc_patch);
-			pr_info("cvchg: puc last row vbat %u -> %d (num=%u)\n",
-				cur_vbat, want, num);
+		if (applied) {
+			for (i = 1; i <= (int)ARRAY_SIZE(old); i++)
+				pr_info("cvchg: puc row[%d] ibus %u -> %u (vbat=%u)\n",
+					i, old[i - 1], puc_normal_ibus(i), mv[i - 1]);
 		}
 	}
 

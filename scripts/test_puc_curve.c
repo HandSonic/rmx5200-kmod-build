@@ -18,7 +18,7 @@ struct pt_regs { unsigned long regs[1]; };
 #define atomic_read(x) (*(x))
 #define atomic_inc(x) (++*(x))
 #define atomic_add(n, x) (*(x) += (n))
-#define pr_info(...) ((void)0)
+#define pr_info(...) do { if (0) printf(__VA_ARGS__); } while (0)
 #define kaddr_valid(x) ((x) != 0)
 #define puc_lock(flags) (*(flags) = 0)
 #define puc_unlock(flags) ((void)(flags))
@@ -91,18 +91,10 @@ static void replay(step *rows, u32 num, bool taper)
 
 	memcpy(original, rows, bytes);
 	memcpy(expected, rows, bytes);
-	for (u32 i = 0; i + 1 < num; i++) {
-		if (rows[i][1] >= 4560 || rows[i][3])
-			continue;
-		u32 target = rows[0][2];
-		if (taper && i == 11)
-			target = 8500;
-		if (taper && i == 12)
-			target = 6400;
-		if (target > rows[i][2]) {
-			expected[i][2] = target;
-			count++;
-		}
+	if (taper) {
+		for (u32 i = 1; i <= 12; i++)
+			expected[i][2] = i == 11 ? 8500 : i == 12 ? 6400 : 10900;
+		count = 12;
 	}
 	ladder_hook = 0;
 	assert(puc_pre(NULL, &regs) == 0);
@@ -117,6 +109,25 @@ static void replay(step *rows, u32 num, bool taper)
 	puc_restore_all_locked(&restored, &skipped, &first_skip);
 	assert(restored == count && skipped == 0 && puc_saved_n == 0);
 	assert(!memcmp(original, rows, bytes));
+}
+
+static void insufficient_space(step *rows, u32 num)
+{
+	struct { step *rows; u32 num; } desc = {rows, num};
+	unsigned long curve = (unsigned long)&desc;
+	struct pt_regs regs = {{(unsigned long)&curve}};
+	step original[PUC_MAXROWS];
+	int before = puc_patch;
+
+	memcpy(original, rows, num * sizeof(step));
+	ladder_hook = 1;
+	puc_saved_n = PUC_MAXSAVE - 11;
+	assert(puc_pre(NULL, &regs) == 0);
+	assert(puc_poisoned && puc_saved_n == PUC_MAXSAVE - 11);
+	assert(puc_patch == before && !memcmp(original, rows, num * sizeof(step)));
+	puc_saved_n = 0;
+	puc_poisoned = 0;
+	ladder_hook = 0;
 }
 
 int main(void)
@@ -143,15 +154,28 @@ int main(void)
 			rows[20][2] = 1700;
 		}
 		replay(rows, n, true);
+		insufficient_space(rows, n);
+		rows[1][2] = 10900;
+		replay(rows, n, false);
+		rows[1][2] = 10000;
 		rows[0][4] = 60;
 		replay(rows, n, false);
 		rows[0][4] = 30;
 		rows[n - 1][2] += 50;
 		replay(rows, n, false);
+		rows[n - 1][2] -= 50;
+		rows[10][0] = 9000;
+		replay(rows, n, false);
+		rows[10][0] = 11000;
+		ladder_vbat = 4600;
+		replay(rows, n, true);
+		ladder_vbat = 4570;
 	}
 	replay(rows + 13, 9, false);
+	step warm[] = {{11000, 4120, 1800, 0, 0}, {11000, 4130, 500, 1, 0}};
+	replay(warm, ARRAY_SIZE(warm), false);
 	assert(!puc_poisoned);
-	puts("PASS: 21/22-row taper, alternate timer/tail, short curve, hook off, repeated calls and restore");
+	puts("PASS: matched curves, near misses, voltage preservation, capacity, repeat and restore");
 	return 0;
 }
 #endif
