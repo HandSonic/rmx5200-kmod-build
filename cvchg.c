@@ -782,7 +782,7 @@ static int puc_hook_get(char *buf, const struct kernel_param *kp)
  * 仅用原表识别，不能凭首档电流把其他温区、协议或高 SOC 表认成同一条曲线。
  * 两个温区共用前 18 行，之后分别以 2400 或 2000、1800 mA 收尾。
  */
-static const struct {
+static const struct dodge_step {
 	u16 vbat;
 	u16 ibus;
 } dodge_normal_steps[] = {
@@ -844,6 +844,50 @@ static int puc_apply_early_locked(unsigned long rows, u32 num, u32 target)
 	return count;
 }
 
+/*
+ * RMX5200 默认 UFCS 常温长表。档号从 0 开始，首次持续越过
+ * 4530mV 后由 10 进入 11。两次记录分别约为 73% 和 77%。
+ * 用原表已有的电流档过渡，保持 4560mV 起的收尾段。
+ */
+static u32 puc_normal_ibus(u32 level)
+{
+	switch (level) {
+	case 11:
+		return 8500;
+	case 12:
+		return 6400;
+	default:
+		return 10900;
+	}
+}
+
+static bool puc_normal_row_matches(u32 num, u32 level, const u32 *row)
+{
+	static const struct {
+		u16 vbat;
+		u16 ibus;
+	} common[] = {
+		{4110, 10900}, {4120, 10000}, {4120, 9100}, {4120, 8500},
+		{4330, 8000}, {4330, 7500}, {4330, 7000}, {4330, 6500},
+		{4470, 6400}, {4470, 6000}, {4530, 5600}, {4530, 5500},
+		{4530, 5000}, {4560, 4800}, {4560, 4500}, {4560, 4000},
+		{4560, 3500}, {4560, 3000}, {4560, 2500}, {4560, 2000},
+	};
+
+	if ((num != 21 && num != 22) || level >= num || row[0] != 11000 ||
+	    row[3] != (level == num - 1) || row[4] != (level ? 0 : 30))
+		return false;
+	if (level == num - 1)
+		return row[1] == 4570 && row[2] == (num == 21 ? 1700 : 1100);
+	if (level == ARRAY_SIZE(common))
+		return row[1] == 4560 && row[2] == 1500;
+	if (row[1] != common[level].vbat)
+		return false;
+	/* 重入时可同时看到已写入档和待写入档。 */
+	return row[2] == common[level].ibus ||
+	       (level < 13 && row[2] == puc_normal_ibus(level));
+}
+
 /* 读路径统一经 puc_rd 逐行校验（仅占 20B 栈帧，避免在 kprobe 栈上分配 640B 数组），
  * 先全表校验再持锁原子保存并写入，任一异常均跳过或 fail-closed。*/
 static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
@@ -852,6 +896,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	unsigned long desc, rows;
 	u32 num, prev_vbat = 0, row[5];
 	int want, i, early_count = 0;
+	bool normal_curve = true;
 
 	if (!READ_ONCE(ladder_hook) || !kaddr_valid(puc) || (puc & 7))
 		return 0;
@@ -895,6 +940,8 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 			return puc_skip(4, "row range", num, row[1]);
 		if (i && row[1] < prev_vbat)
 			return puc_skip(5, "row order", num, row[1]);
+		if (normal_curve && !puc_normal_row_matches(num, i, row))
+			normal_curve = false;
 		prev_vbat = row[1];
 	}
 	if (row[3] == 0)
@@ -927,7 +974,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		}
 	}
 
-	/* 其余曲线按原来的首档电流处理，保留 4560mV 起的收尾档。 */
+	/* 匹配的常温表仅在越过第 10 档后分段回落，其余表沿用原策略。 */
 	for (i = 0; i < (int)num - 1; i++) {
 		unsigned long a = rows + (unsigned long)i * PUC_ROW_SZ + PUC_ROW_IBUS;
 		unsigned long flags;
@@ -939,7 +986,8 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		if ((int)row[1] >= 4560 || (int)row[3] != 0)
 			continue;
 		cur_ibus = row[2];
-		max_ibus = puc_rd_u32((const void *)(rows + PUC_ROW_IBUS));
+		max_ibus = normal_curve ? puc_normal_ibus(i) :
+			puc_rd_u32((const void *)(rows + PUC_ROW_IBUS));
 		if (cur_ibus >= max_ibus)
 			continue;
 

@@ -10,6 +10,22 @@ on:
     branches: [main]
 
 jobs:
+  curve-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Replay UFCS curves through the module callback
+        run: |
+          set -eu
+          sed -n -e '/^#define PUC_ROW_/p' -e '/^#define PUC_MAX/p' \
+            -e '/^struct puc_save {/,/^static int puc_saved_n;/p' \
+            -e '/^static int puc_rd(.*n)$/,/^static void puc_restore_log(/{ /^static void puc_restore_log(/!p; }' \
+            -e '/^static const struct dodge_step {$/,/^static bool puc_entry_ok(u32 insn)$/{ /^static bool puc_entry_ok(/!p; }' \
+            cvchg.c > "$RUNNER_TEMP/puc.inc"
+          cc -std=c11 -Wall -Werror -I"$RUNNER_TEMP" -fsanitize=address,undefined \
+            scripts/test_puc_curve.c -o "$RUNNER_TEMP/test-puc"
+          "$RUNNER_TEMP/test-puc"
+
   build:
     runs-on: ubuntu-latest
     container:
