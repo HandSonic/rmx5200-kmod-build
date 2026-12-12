@@ -286,7 +286,8 @@ MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
 
 /* ============================================================================
  * 阶梯表运行期改写参数（见下方 puc_kp）
- *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 cvchg.sh 在 ENGAGE 后开启）
+ *   ladder_hook  1 = 允许改写阶梯电流和末档 target_vbat（由 cvchg.sh 在 ENGAGE 后开启）
+ *   ufcs_early_ibus_ma  RMX5200 指定常温表的前段电流，0 沿用首档；仅在加载时设置
  *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；强制校验 4400..4600）
  *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
  * ==========================================================================*/
@@ -295,7 +296,11 @@ static int puc_hook_get(char *buf, const struct kernel_param *kp);
 static const struct kernel_param_ops puc_hook_ops = { .set = puc_hook_set, .get = puc_hook_get };
 static int ladder_hook;   /* 0/1 */
 module_param_cb(ladder_hook, &puc_hook_ops, &ladder_hook, 0644);
-MODULE_PARM_DESC(ladder_hook, "1 = allow last-row target_vbat rewrite; 0 = disable and restore (default 0)");
+MODULE_PARM_DESC(ladder_hook, "1 = allow curve current and last-row voltage rewrites; 0 = disable and restore (default 0)");
+
+static int ufcs_early_ibus_ma;
+module_param(ufcs_early_ibus_ma, int, 0444);
+MODULE_PARM_DESC(ufcs_early_ibus_ma, "RMX5200 normal UFCS 9.1A curves only: 0 = use first row, or 9100..10900 mA in 50 mA steps");
 
 static int ladder_vbat = 4570;
 
@@ -356,6 +361,7 @@ MODULE_PARM_DESC(ladder_force, "1 = ignore poison and patch anyway (debug only)"
 #define PUC_DESC_OFF    0x378	/* 手工 delta 兜底默认偏移（自动锚点模式下动态解析覆盖）*/
 #define PUC_ROW_SZ      0x14
 #define PUC_ROW_VBAT    0x04
+#define PUC_ROW_IBUS    0x08
 
 /* 前置声明：入口序言校验 */
 static bool puc_entry_ok(u32 insn);
@@ -771,6 +777,73 @@ static int puc_hook_get(char *buf, const struct kernel_param *kp)
 	return n;
 }
 
+/*
+ * RMX5200 silicon_p_dodge 的原厂 UFCS low / mid_low 常温表。
+ * 仅用原表识别，不能凭首档电流把其他温区、协议或高 SOC 表认成同一条曲线。
+ * 两个温区共用前 18 行，之后分别以 2400 或 2000、1800 mA 收尾。
+ */
+static const struct {
+	u16 vbat;
+	u16 ibus;
+} dodge_normal_steps[] = {
+	{4100, 9100}, {4140, 8700}, {4140, 8500}, {4140, 8000},
+	{4230, 7800}, {4230, 7500}, {4230, 7000}, {4230, 6500},
+	{4230, 6000}, {4430, 5800}, {4430, 5500}, {4430, 5000},
+	{4430, 4500}, {4430, 4000}, {4430, 3500}, {4560, 3400},
+	{4560, 3000}, {4560, 2500},
+};
+
+static bool puc_dodge_normal_curve(unsigned long rows, u32 num)
+{
+	u32 i, row[5], vbat, ibus;
+
+	if (num != 19 && num != 20)
+		return false;
+	for (i = 0; i < num; i++) {
+		puc_rd(row, (const void *)(rows + i * PUC_ROW_SZ), PUC_ROW_SZ);
+		if (i < ARRAY_SIZE(dodge_normal_steps)) {
+			vbat = dodge_normal_steps[i].vbat;
+			ibus = dodge_normal_steps[i].ibus;
+		} else if (i == num - 1) {
+			vbat = 4570;
+			ibus = num == 19 ? 2400 : 1800;
+		} else {
+			vbat = 4560;
+			ibus = 2000;
+		}
+		if (row[0] != 11000 || row[1] != vbat || row[2] != ibus ||
+		    row[3] != (i == num - 1) || row[4] != (i ? 0 : 60))
+			return false;
+	}
+	return true;
+}
+
+/* 调用者持有 puc_lock。预留全部恢复槽位，任何失败均在写入前返回。 */
+static int puc_apply_early_locked(unsigned long rows, u32 num, u32 target)
+{
+	int count = 0, i;
+
+	if (!puc_dodge_normal_curve(rows, num))
+		return 0;
+	while (count < (int)ARRAY_SIZE(dodge_normal_steps) &&
+	       dodge_normal_steps[count].vbat < 4560)
+		count++;
+	if (count > PUC_MAXSAVE - puc_saved_n)
+		return -ENOSPC;
+	for (i = 0; i < count; i++) {
+		unsigned long addr = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
+
+		if (!puc_save_orig_locked(addr, dodge_normal_steps[i].ibus, target))
+			return -ENOSPC;
+	}
+	for (i = 0; i < count; i++) {
+		unsigned long addr = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
+
+		WRITE_ONCE(*(u32 *)addr, target);
+	}
+	return count;
+}
+
 /* 读路径统一经 puc_rd 逐行校验（仅占 20B 栈帧，避免在 kprobe 栈上分配 640B 数组），
  * 先全表校验再持锁原子保存并写入，任一异常均跳过或 fail-closed。*/
 static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
@@ -778,7 +851,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	unsigned long puc = (unsigned long)regs->regs[0];
 	unsigned long desc, rows;
 	u32 num, prev_vbat = 0, row[5];
-	int want, i;
+	int want, i, early_count = 0;
 
 	if (!READ_ONCE(ladder_hook) || !kaddr_valid(puc) || (puc & 7))
 		return 0;
@@ -833,11 +906,30 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (row[0] == 0 || row[0] > 11000 || row[2] == 0 || row[2] > 11000)
 		return puc_skip(7, "first-step bus range", num, row[0]);
 
-	/* 4560mV 以下统一使用首档 target_ibus，解除原厂 8A/7.5A/6.4A... 的提前降流。
-	 * 上限取首档电流（本机 10900mA），绝不使用 target_vbus；4560mV 及以上的
-	 * 原厂收尾电流、末档电压和退出条件全部保留，温度/过流等 voter 不受影响。 */
+	if (ufcs_early_ibus_ma > 9100 && row[2] == 9100) {
+		unsigned long flags;
+
+		puc_lock(&flags);
+		if (READ_ONCE(ladder_hook) && !atomic_read(&puc_poisoned) &&
+		    puc_rd_u64((const void *)(puc + g_desc_off)) == desc &&
+		    puc_rd_u64((const void *)desc) == rows &&
+		    puc_rd_u32((const void *)(desc + 8)) == num)
+			early_count = puc_apply_early_locked(rows, num, ufcs_early_ibus_ma);
+		puc_unlock(flags);
+		if (early_count < 0) {
+			puc_poison("save table full");
+			return 0;
+		}
+		if (early_count) {
+			atomic_add(early_count, &puc_patch);
+			pr_info("cvchg: UFCS early silicon_p_dodge num=%u first=9100 target=%d patched=%d\n",
+				num, ufcs_early_ibus_ma, early_count);
+		}
+	}
+
+	/* 其余曲线按原来的首档电流处理，保留 4560mV 起的收尾档。 */
 	for (i = 0; i < (int)num - 1; i++) {
-		unsigned long a = rows + (unsigned long)i * PUC_ROW_SZ + 0x8;
+		unsigned long a = rows + (unsigned long)i * PUC_ROW_SZ + PUC_ROW_IBUS;
 		unsigned long flags;
 		u32 cur_ibus, max_ibus;
 		bool did_patch = false;
@@ -847,7 +939,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		if ((int)row[1] >= 4560 || (int)row[3] != 0)
 			continue;
 		cur_ibus = row[2];
-		max_ibus = puc_rd_u32((const void *)(rows + 0x8));
+		max_ibus = puc_rd_u32((const void *)(rows + PUC_ROW_IBUS));
 		if (cur_ibus >= max_ibus)
 			continue;
 
@@ -1874,6 +1966,12 @@ static void __init pdo_init_hook(void)
 static int __init cvchg_init(void)
 {
 	int ret;
+
+	if (ufcs_early_ibus_ma && (ufcs_early_ibus_ma < 9100 ||
+	    ufcs_early_ibus_ma > 10900 || ufcs_early_ibus_ma % 50)) {
+		pr_err("cvchg: invalid ufcs_early_ibus_ma=%d\n", ufcs_early_ibus_ma);
+		return -EINVAL;
+	}
 
 	if (ladder_dup_delta < 0) {
 		pr_err("cvchg: ladder_dup_delta=%d 非法（不得为负），拒绝加载\n",
