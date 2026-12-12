@@ -31,36 +31,16 @@ jobs:
     needs: batsoh-test
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/ylarod/ddk-min:android16-6.12-20260313
+      image: ghcr.io/ylarod/ddk-min:android16-6.12-20260828
     steps:
       - uses: actions/checkout@v4
-      - name: Build the independent telemetry model
+      - name: Build and check battery model on release sources
         run: |
           set -eu
-          K=${KDIR:-/opt/ddk/kdir/android16-6.12}
-          test -s "$K/Module.symvers"
-          mkdir -p /tmp/batsoh out
-          cp batsoh.c batsoh_model.h /tmp/batsoh/
-          printf 'obj-m += batsoh.o\n' > /tmp/batsoh/Makefile
-          grep -E '[[:space:]](module_layout|kmalloc_caches|sysfs_create_group|sysfs_remove_group|__kmalloc_cache_noprof)[[:space:]]' "$K/Module.symvers"
-          make -C "$K" M=/tmp/batsoh CC=clang modules
-          cp /tmp/batsoh/batsoh.ko "$K/Module.symvers" out/
-          strings out/batsoh.ko | grep '^vermagic='
-          llvm-readelf -SW out/batsoh.ko | grep -E '__versions|__version_ext|this_module'
-          S=/opt/ddk/src/android16-6.12/scripts/mod
-          if [ -e "$S/modpost.c" ]; then
-            ls -l "$S" "$K/scripts/mod"
-            sed -n '1834,1928p' "$S/modpost.c"
-          fi
-      - name: Check module symbol versions
-        run: |
-          set -eu
-          python3 -m pip install --quiet pyelftools || (apt-get update -qq && apt-get install -y -qq python3-pyelftools)
-          python3 scripts/check_batsoh.py out scripts/expected_crc.json
-          cd out
-          sha256sum batsoh.ko > batsoh.ko.sha256
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends libelf-dev libssl-dev flex bison bc python3-pyelftools
+          sh scripts/build_batsoh.sh
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: batsoh-rmx5200
           path: out/
