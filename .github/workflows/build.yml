@@ -29,7 +29,21 @@ jobs:
           "$RUNNER_TEMP/test-puc"
           cc -std=c11 -Wall -Werror -O2 -DREPLAY_CAPTURE -I"$RUNNER_TEMP" \
             scripts/test_puc_curve.c -o replay-linux
-      - name: Build read-only Android callback replay for both revisions
+      - name: Build Windows replay for private device data
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -eu
+          if ! command -v x86_64-w64-mingw32-gcc-posix >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix
+          fi
+          # LLP64 has 32-bit long. Use native pointer-sized slots in the host copies.
+          mkdir -p "$RUNNER_TEMP/win"
+          sed 's/unsigned long/uintptr_t/g' "$RUNNER_TEMP/puc.inc" > "$RUNNER_TEMP/win/puc.inc"
+          sed 's/unsigned long/uintptr_t/g' scripts/test_puc_curve.c > "$RUNNER_TEMP/win/replay.c"
+          x86_64-w64-mingw32-gcc-posix -std=c11 -O2 -static -DREPLAY_CAPTURE \
+            "$RUNNER_TEMP/win/replay.c" -o replay-windows.exe
+      - name: Build read-only Android callback replay
         run: |
           set -eu
           cc="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"

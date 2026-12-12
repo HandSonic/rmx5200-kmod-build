@@ -32,6 +32,8 @@ static bool ladder_force, ladder_probe;
 #include "puc.inc"
 
 typedef u32 step[5];
+_Static_assert(sizeof(unsigned long) == 8, "replay requires 64-bit address slots");
+_Static_assert(sizeof(step) == PUC_ROW_SZ, "row layout must match driver");
 
 #ifdef REPLAY_CAPTURE
 /* Run the callback on a private copy of each device-tree property. */
