@@ -29,10 +29,12 @@
 #define PAGE 16384
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define SYSFS_TYPE 0x62656572
-enum index_id { SOH, FCC, QMAX, RM, LOG, BCC, COUNTER, FULL, EVENT, PS_SOH, FILES };
+enum index_id { SOH, FCC, QMAX, RM, LOG, BCC, CYCLE_OP, AGING,
+                COUNTER, FULL, EVENT, PS_SOH, CYCLE_PS, FILES };
 static const char *const names[FILES] = {
     "battery_soh", "battery_fcc", "battery_qmax", "battery_rm",
-    "battery_log_content", "bcc_parms", "charge_counter", "charge_full", "uevent", "soh"
+    "battery_log_content", "bcc_parms", "battery_cc", "aging_ffc_data",
+    "charge_counter", "charge_full", "uevent", "soh", "cycle_count"
 };
 static const char *const op_dirs[] = {
     "/sys/devices/virtual/oplus_chg/battery", "/sys/class/oplus_chg/battery"
@@ -43,6 +45,8 @@ static const char *const ps_dirs[] = {
 };
 static const char *ps, *op;
 static unsigned int percent, design, event_keys;
+static bool use_cycles, cycle_log;
+static unsigned int cycles;
 static struct bsm_columns columns;
 static int capacity_fd = -1;
 static int page_size;
@@ -64,7 +68,7 @@ static bool fixture;
 static volatile sig_atomic_t stop;
 
 static int group_for(int id) { return files[id].group; }
-static bool control(int id) { return id == EVENT || id == BCC; }
+static bool control(int id) { return id == EVENT || id == BCC || id == AGING; }
 static void stopping(int sig) { (void)sig; stop = 1; }
 static int fail(const char *where) {
     fprintf(stderr, "batsoh: %s: %s\n", where, strerror(errno));
@@ -167,6 +171,10 @@ static int find_inputs(void) {
     for (unsigned j = 0; j < ARRAY_SIZE(op_dirs); ++j) {
         if (!access(op_dirs[j], F_OK)) { op = op_dirs[j]; break; }
     }
+    if (!percent && use_cycles) {
+        if (!op && !ps) { errno = ENODEV; return fail("battery"); }
+        return 0;
+    }
     if (!ps) { errno = ENODEV; return fail("battery capacity"); }
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/capacity", ps);
@@ -195,6 +203,11 @@ struct frame {
 };
 static struct frame frames[2];
 static int current;
+static int actual_cycles(unsigned *ref) {
+    int id = files[CYCLE_OP].enabled ? CYCLE_OP : CYCLE_PS;
+    return files[id].enabled ? uint_fd(files[id].origin, ref) : -1;
+}
+
 static int render(int id, const struct bsm_values *v, char *dst, bool probe) {
     char raw[PAGE];
     unsigned value = 0;
@@ -205,9 +218,32 @@ static int render(int id, const struct bsm_values *v, char *dst, bool probe) {
     case RM: value = v->rm; break;
     case COUNTER: value = v->counter; break;
     case FULL: value = v->full; break;
-    case LOG:
+    case CYCLE_OP: case CYCLE_PS: value = v->cycles; break;
+    case AGING: {
+        unsigned real;
+        if (actual_cycles(&real) || original(files[AGING].origin, raw, PAGE) < 0)
+            return -EINVAL;
+        return bsm_cycle_column(raw, 9, 5, real, v->cycles, dst, PAGE);
+    }
+    case LOG: {
         if (original(files[LOG].origin, raw, PAGE) < 0) return -EIO;
+        if (use_cycles && columns.cycle && (probe || cycle_log)) {
+            unsigned real;
+            char copy[PAGE];
+            strcpy(copy, raw);
+            int n = -EINVAL;
+            if (!actual_cycles(&real) && (!probe || real != 0))
+                n = bsm_cycle_column(copy, columns.count, columns.cycle,
+                                     real, v->cycles, dst, PAGE);
+            if (probe) cycle_log = n > 0;
+            if (cycle_log) {
+                if (!percent || n < 0) return n;
+                strcpy(raw, dst);
+            }
+        }
+        if (!percent) return -ENODATA;
         return bsm_csv(raw, v, &columns, 0, dst, PAGE);
+    }
     case BCC: {
         unsigned raw_qmax;
         if (!files[QMAX].enabled || uint_fd(files[QMAX].origin, &raw_qmax) ||
@@ -218,7 +254,8 @@ static int render(int id, const struct bsm_values *v, char *dst, bool probe) {
         if (original(files[EVENT].origin, raw, PAGE) < 0) return -EIO;
         unsigned keys = (files[COUNTER].enabled ? 1u : 0u) |
                         (files[FULL].enabled ? 2u : 0u) |
-                        (files[PS_SOH].enabled ? 4u : 0u);
+                        (files[PS_SOH].enabled ? 4u : 0u) |
+                        (use_cycles ? 8u : 0u);
         return bsm_event_select(raw, v, dst, PAGE, probe ? keys : event_keys,
                                 probe ? &event_keys : NULL);
     }
@@ -231,11 +268,12 @@ static int feed(void) {
     if (fixture) return 0;
     struct frame *next = &frames[1-current];
     unsigned soc;
-    struct bsm_values v;
-    if (uint_fd(capacity_fd, &soc) || bsm_calc(design, percent, soc, &v)) {
+    struct bsm_values v = { .cycles = cycles };
+    if (percent && (uint_fd(capacity_fd, &soc) || bsm_calc(design, percent, soc, &v))) {
         errno = ERANGE;
         return -1;
     }
+    v.cycles = cycles;
     for (int id = 0; id < FILES; ++id) {
         if (!files[id].enabled) continue;
         int n = render(id, &v, next->text[id], false);
@@ -445,15 +483,15 @@ static int prepare_endpoint(int id, const struct bsm_values *v) {
         fs.f_type != SYSFS_TYPE || !S_ISREG(f->st.st_mode) ||
         !(f->st.st_mode & 0400) || label(f->path, f->context, sizeof(f->context)))
         goto unsupported;
-    /* Only the two tested control types may be writable. */
+    /* Never expose writes on scalar cycle counters. */
     if ((f->st.st_mode & 0222) && (!control(id) ||
         (f->st.st_mode & 0777) != 0644 ||
-        (f->st.st_uid && !(id == BCC && f->st.st_uid == 1000))))
+        (f->st.st_uid && !((id == BCC || id == AGING) && f->st.st_uid == 1000))))
         goto unsupported;
     if (id == LOG && (read_from(op, "battery_log_head", text, PAGE) < 0 ||
                       bsm_columns_from_header(text, &columns)))
         goto unsupported;
-    if (id != LOG && id != EVENT && id != BCC) {
+    if (id != LOG && id != EVENT && id != BCC && id != AGING) {
         unsigned val;
         if (uint_fd(f->origin, &val) || ((id == SOH || id == PS_SOH) && (!val || val > 100)) ||
             ((id == FCC || id == QMAX || id == RM) && val > 200000))
@@ -479,13 +517,25 @@ unsupported:
 }
 
 static int prepare(void) {
-    struct bsm_values v;
-    if (find_inputs() || bsm_calc(design, percent, 50, &v)) return -1;
+    struct bsm_values v = { .cycles = cycles };
+    if (find_inputs() || (percent && bsm_calc(design, percent, 50, &v))) return -1;
+    v.cycles = cycles;
     /* Detect scalar attributes before compound views. */
-    const int order[] = {SOH, FCC, QMAX, RM, COUNTER, FULL, PS_SOH, LOG, EVENT, BCC};
-    for (unsigned i = 0; i < ARRAY_SIZE(order); ++i)
-        if (prepare_endpoint(order[i], &v) < 0) return -1;
-    if (!files[SOH].enabled && !files[PS_SOH].enabled &&
+    const int order[] = {CYCLE_OP, CYCLE_PS, SOH, FCC, QMAX, RM, COUNTER, FULL,
+                         PS_SOH, LOG, EVENT, BCC, AGING};
+    for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+        int id = order[i];
+        bool cycle_node = id == CYCLE_OP || id == CYCLE_PS || id == AGING;
+        if (cycle_node && !use_cycles) continue;
+        if (!percent && !cycle_node && id != EVENT && id != LOG) continue;
+        if (prepare_endpoint(id, &v) < 0) return -1;
+    }
+    if (use_cycles && !files[CYCLE_OP].enabled && !files[CYCLE_PS].enabled &&
+        !(files[EVENT].enabled && (event_keys & 8))) {
+        errno = ENOTSUP;
+        return fail("no usable cycle counter");
+    }
+    if (percent && !files[SOH].enabled && !files[PS_SOH].enabled &&
         !files[FCC].enabled && !files[FULL].enabled) {
         errno = ENOTSUP;
         return fail("no supported health or full-capacity node");
@@ -673,16 +723,22 @@ static int supervise(int heartbeat, pid_t child) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2 || argc > 3 || (strcmp(argv[1], "run") && strcmp(argv[1], "fixture") && strcmp(argv[1], "probe"))) {
-        fprintf(stderr, "usage: %s run <1..100> | fixture | probe\n", argv[0]);
+    if (argc < 2 || argc > 4 || (strcmp(argv[1], "run") && strcmp(argv[1], "fixture") && strcmp(argv[1], "probe"))) {
+        fprintf(stderr, "usage: %s run <1..100|-> [cycles] | fixture | probe [percent|-] [cycles]\n", argv[0]);
         return 2;
     }
     page_size = (int)sysconf(_SC_PAGESIZE);
     if (page_size <= 0 || page_size > PAGE) return fail("page size");
     fixture = !strcmp(argv[1], "fixture");
     percent = 75;
-    if (!strcmp(argv[1], "run") && (argc != 3 || bsm_number(argv[2], &percent) ||
-                                    percent < 1 || percent > 100)) return 2;
+    if (!strcmp(argv[1], "run") && argc < 3) return 2;
+    if (argc >= 3) {
+        if (!strcmp(argv[2], "-")) percent = 0;
+        else if (bsm_number(argv[2], &percent) || !percent || percent > 100) return 2;
+    }
+    use_cycles = argc == 4;
+    if (use_cycles && bsm_number(argv[3], &cycles)) return 2;
+    if (!percent && !use_cycles) return 2;
     if (getuid() || geteuid()) return 1;
     if (!strcmp(argv[1], "probe")) {
         if (prepare()) return 1;

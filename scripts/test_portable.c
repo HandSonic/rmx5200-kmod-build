@@ -76,6 +76,48 @@ static void node(const char *dir, const char *name, const char *value) {
     close(fd);
 }
 
+static void check_cycles(int scenario, const char *base, const char *vendor) {
+    bool combined = scenario == 9;
+    use_cycles = scenario != 8;
+    cycles = scenario == 10 ? 0 : 321;
+    percent = combined || !use_cycles ? 75 : 0;
+    node(base, "capacity", "38\n");
+    if (percent) node(base, "charge_full_design", "7000000\n");
+    node(base, "charge_full", "6800000\n");
+    if (scenario != 13)
+        node(base, "uevent", "POWER_SUPPLY_CYCLE_COUNT=600\nPOWER_SUPPLY_CHARGE_FULL=6800000\n");
+    if (scenario != 12 && scenario != 13) {
+        node(base, "cycle_count", "600\n");
+        node(vendor, "battery_cc", "600\n");
+        node(vendor, "aging_ffc_data", scenario == 11 ?
+             "0,2,0,0,99,4520,4475,4500,4460\n" : "0,2,0,0,600,4520,4475,4500,4460\n");
+        node(vendor, "battery_log_head", ",batt_soh,chg_cycle,batt_rm,batt_fcc,batt_qmax\n");
+        node(vendor, "battery_log_content", scenario == 10 ?
+             ",92,0,2100,6000,6519\n" : ",92,600,2100,6000,6519\n");
+    }
+    if (scenario == 13) { assert(prepare() < 0); return; }
+    assert(!prepare());
+    struct frame *f = &frames[current];
+    if (scenario == 8) {
+        assert(!files[CYCLE_PS].enabled && !files[CYCLE_OP].enabled && !files[AGING].enabled);
+        assert(strstr(f->text[EVENT], "CYCLE_COUNT=600\n"));
+        assert(strstr(f->text[LOG], ",75,600,"));
+        return;
+    }
+    assert(strstr(f->text[EVENT], cycles ? "CYCLE_COUNT=321\n" : "CYCLE_COUNT=0\n"));
+    assert(strstr(f->text[EVENT], combined ? "CHARGE_FULL=5250000\n" : "CHARGE_FULL=6800000\n"));
+    assert(files[FULL].enabled == combined);
+    if (scenario == 12) { assert(active == 1); return; }
+    assert(!strcmp(f->text[CYCLE_PS], cycles ? "321\n" : "0\n"));
+    assert(!strcmp(f->text[CYCLE_OP], f->text[CYCLE_PS]));
+    if (scenario == 11) assert(!files[AGING].enabled);
+    else assert(!strcmp(f->text[AGING], cycles ?
+        "0,2,0,0,321,4520,4475,4500,4460\n" : "0,2,0,0,0,4520,4475,4500,4460\n"));
+    if (scenario == 10) assert(!files[LOG].enabled);
+    else assert(!strcmp(f->text[LOG], combined ?
+        ",75,321,1995,5250,5475\n" : ",92,321,2100,6000,6519\n"));
+}
+
 static void check(int scenario) {
     char dir[] = "mockXXXXXX";
     assert(mkdtemp(dir) && !chdir(dir));
@@ -83,6 +125,7 @@ static void check(int scenario) {
     const char *vendor = op_dirs[scenario % ARRAY_SIZE(op_dirs)];
     percent = 75;
     page_size = scenario % 2 ? 16384 : 4096;
+    if (scenario >= 8) { check_cycles(scenario, base, vendor); return; }
     node(base, "capacity", "38\n");
     if (scenario != 4 && scenario != 6) node(base, "charge_full_design", "7000000\n");
     if (scenario != 7) node(base, "charge_full", "6800000\n");
@@ -129,7 +172,7 @@ static void check(int scenario) {
 }
 
 int main(void) {
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 14; i++) {
         pid_t pid = fork();
         assert(pid >= 0);
         if (!pid) { check(i); _exit(0); }
@@ -140,6 +183,6 @@ int main(void) {
             return 1;
         }
     }
-    puts("PASS: 8 battery profiles, dynamic samples, partial keys, 4/16 KiB pages");
+    puts("PASS: 14 profiles including health-only, combined, zero, cycle-only, unsupported and event-only");
     return 0;
 }
