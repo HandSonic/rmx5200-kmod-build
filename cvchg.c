@@ -4,8 +4,9 @@
  *
  * 四个运行期可逆机制（都在厂商驱动 oplus_chg_v2.ko 内，零硬编码偏移、停用/卸载原子还原）：
  *
- *  A) 阶梯电流 kprobe（puc_strategy_get_data 的 v2 实现）
- *     仅对完整匹配的 RMX5200 常温 UFCS 表改写电流，保留原厂电压和退出条件。
+ *  A) 阶梯末档改写 kprobe（puc_strategy_get_data 的 v2 实现）
+ *     把三方 PPS/UFCS 充电曲线末档的 target_vbat 从 4500mV 抬到 ladder_vbat(默认 4570)，
+ *     避免策略在 4500 就 curve exit 掉回 5V。
  *     ∵ 该函数有两份同名 LOCAL 实现、且 delta/结构偏移每个小版本都不同，
  *     故用「puc2_strategy_register 锚点自定位 + 指纹校验」在加载时动态解析，而非硬编码。
  *
@@ -285,21 +286,16 @@ MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
 
 /* ============================================================================
  * 阶梯表运行期改写参数（见下方 puc_kp）
- *   ladder_hook  1 = 允许匹配表的电流改写
- *   ufcs_early_ibus_ma  仅在加载时显式设置，默认不改 silicon_p_dodge
- *   ladder_vbat  兼容旧版服务的参数，保留读写回显，不修改电压
- *   ladder_probe 1 = 打印一次曲线，不影响 ladder_hook 状态
+ *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 cvchg.sh 在 ENGAGE 后开启）
+ *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；强制校验 4400..4600）
+ *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
  * ==========================================================================*/
 static int puc_hook_set(const char *val, const struct kernel_param *kp);
 static int puc_hook_get(char *buf, const struct kernel_param *kp);
 static const struct kernel_param_ops puc_hook_ops = { .set = puc_hook_set, .get = puc_hook_get };
 static int ladder_hook;   /* 0/1 */
 module_param_cb(ladder_hook, &puc_hook_ops, &ladder_hook, 0644);
-MODULE_PARM_DESC(ladder_hook, "1 = allow matched UFCS current edits; 0 = disable and restore (default)");
-
-static int ufcs_early_ibus_ma;
-module_param(ufcs_early_ibus_ma, int, 0444);
-MODULE_PARM_DESC(ufcs_early_ibus_ma, "RMX5200 normal 9.1A UFCS only: 0 = unchanged, or 9100..10900 mA in 50 mA steps");
+MODULE_PARM_DESC(ladder_hook, "1 = allow last-row target_vbat rewrite; 0 = disable and restore (default 0)");
 
 static int ladder_vbat = 4570;
 
@@ -328,7 +324,7 @@ static const struct kernel_param_ops ladder_vbat_ops = {
 	.get = ladder_vbat_get,
 };
 module_param_cb(ladder_vbat, &ladder_vbat_ops, &ladder_vbat, 0644);
-MODULE_PARM_DESC(ladder_vbat, "legacy setting for service compatibility, no voltage writes");
+MODULE_PARM_DESC(ladder_vbat, "target mV for last level (4400..4600, default 4570)");
 
 static bool ladder_probe;
 module_param(ladder_probe, bool, 0644);
@@ -350,7 +346,8 @@ MODULE_PARM_DESC(ladder_force, "1 = ignore poison and patch anyway (debug only)"
  *   row[3](+0x0c) = flags（bit0=1 标示末档）
  *   推进条件：vbat > row[cur].target_vbat -> cur++；cur >= num -> "curve exit"
  *
- * 末档、温区和未知曲线保留原值，不能从首档电流推断其余档位的适用范围。
+ * 所以"改表"= 把**最后一行的 target_vbat** 抬高至 ladder_vbat（默认 4570mV）：
+ *   index 到 num-1 就停住，不再越界 -> 不打印 curve exit -> PPS/UFCS 不退。
  *
  * 定位方式：默认通过全局唯一锚点 puc2_strategy_register 动态解析 copy2 入口地址与 g_desc_off；
  *   仅在显式传入加载参数 ladder_dup_delta (>0) 时走 symbol_name + offset 手工兜底。
@@ -360,6 +357,7 @@ MODULE_PARM_DESC(ladder_force, "1 = ignore poison and patch anyway (debug only)"
 #define PUC_ROW_SZ      0x14
 #define PUC_ROW_VBAT    0x04
 #define PUC_ROW_IBUS    0x08
+static bool puc_kp_ok;
 
 /* 前置声明：入口序言校验 */
 static bool puc_entry_ok(u32 insn);
@@ -775,248 +773,398 @@ static int puc_hook_get(char *buf, const struct kernel_param *kp)
 	return n;
 }
 
-/*
- * RMX5200 silicon_p_dodge 的原厂 UFCS low / mid_low 常温表。
- * 仅用原表识别，不能凭首档电流把其他温区、协议或高 SOC 表认成同一条曲线。
- * 两个温区共用前 18 行，之后分别以 2400 或 2000、1800 mA 收尾。
- */
-static const struct dodge_step {
-	u16 vbat;
-	u16 ibus;
-} dodge_normal_steps[] = {
-	{4100, 9100}, {4140, 8700}, {4140, 8500}, {4140, 8000},
-	{4230, 7800}, {4230, 7500}, {4230, 7000}, {4230, 6500},
-	{4230, 6000}, {4430, 5800}, {4430, 5500}, {4430, 5000},
-	{4430, 4500}, {4430, 4000}, {4430, 3500}, {4560, 3400},
-	{4560, 3000}, {4560, 2500},
+/* Independent UFCS current overlay. Only one selected table is owned at a time.
+ * The original ladder_hook owns target_vbat and its separate undo log. */
+#define CURVE_COUNT 76
+static const u8 curve_sizes[] = {21, 22, 9, 8, 5, 6, 2, 3};
+static const u16 curve_base[] = {
+	10900, 10000, 9100, 8500, 8000, 7500, 7000, 6500, 6400, 6000,
+	5600, 5500, 5000, 4800, 4500, 4000, 3500, 3000, 2500, 2000, 1500, 1100
 };
+static const u16 curve_mv[] = {
+	4110, 4120, 4120, 4120, 4330, 4330, 4330, 4330, 4470, 4470, 4530, 4530, 4530
+};
+static u16 curve_values[CURVE_COUNT];
+static bool curve_on;
+static unsigned long curve_rows;
+static u32 curve_n, curve_off, curve_level, curve_changed;
+static int curve_restore_skips;
 
-static bool puc_dodge_normal_curve(unsigned long rows, u32 num)
+/* All shorter profiles are suffixes of one of the two normal profiles. */
+static u32 curve_index(u32 n, u32 i)
 {
-	u32 i, row[5], vbat, ibus;
+	return ((n == 21 || n == 9 || n == 5 || n == 2) ? 21 : 22) - n + i;
+}
 
-	if (num != 19 && num != 20)
-		return false;
-	for (i = 0; i < num; i++) {
-		puc_rd(row, (const void *)(rows + i * PUC_ROW_SZ), PUC_ROW_SZ);
-		if (i < ARRAY_SIZE(dodge_normal_steps)) {
-			vbat = dodge_normal_steps[i].vbat;
-			ibus = dodge_normal_steps[i].ibus;
-		} else if (i == num - 1) {
-			vbat = 4570;
-			ibus = num == 19 ? 2400 : 1800;
-		} else {
-			vbat = 4560;
-			ibus = 2000;
+static u32 curve_factory(u32 n, u32 i)
+{
+	u32 j = curve_index(n, i);
+
+	return j == 20 && i == n - 1 ? 1700 : curve_base[j];
+}
+
+static u32 curve_max(u32 n, u32 i)
+{
+	if (n >= 21 && i <= 12)
+		return i == 12 ? 6400 : i == 11 ? 8500 : 10900;
+	return curve_factory(n, i);
+}
+
+/* One complete, canonical CSV line. Never publish partially parsed profiles. */
+static int curve_parse(const char *s, u16 *out)
+{
+	u32 t, i, v, k = 0;
+
+	for (t = 0; t < ARRAY_SIZE(curve_sizes); t++) {
+		u32 n = curve_sizes[t], prev = 10900;
+
+		for (i = 0; i < n; i++) {
+			if (k && *s++ != ',')
+				return -EINVAL;
+			if (*s < '1' || *s > '9')
+				return -EINVAL;
+			v = 0;
+			while (*s >= '0' && *s <= '9') {
+				v = v * 10 + (*s++ - '0');
+				if (v > prev)
+					return -EINVAL;
+			}
+			if (k >= CURVE_COUNT || v < 500 || v % 50 || v > curve_max(n, i))
+				return -EINVAL;
+			prev = v;
+			out[k++] = v;
 		}
-		if (row[0] != 11000 || row[1] != vbat || row[2] != ibus ||
-		    row[3] != (i == num - 1) || row[4] != (i ? 0 : 60))
-			return false;
 	}
-	return true;
+	if (*s == '\n')
+		s++;
+	return !*s && k == CURVE_COUNT ? 0 : -EINVAL;
 }
 
-/* 调用者持有 puc_lock。预留全部恢复槽位，任何失败均在写入前返回。 */
-static int puc_apply_early_locked(unsigned long rows, u32 num, u32 target)
+/* Accept a raised last voltage only if the existing ladder owns that write.
+ * Do not mistake a cold profile with identical voltages for a normal profile. */
+static bool curve_row_ok(unsigned long addr, u32 n, u32 i, u32 ma)
 {
-	int count = 0, i;
+	u32 j = curve_index(n, i), row[5];
+	u32 mv = i == n - 1 ? 4570 : j < ARRAY_SIZE(curve_mv) ? curve_mv[j] : 4560;
+	int k;
 
-	if (!puc_dodge_normal_curve(rows, num))
-		return 0;
-	while (count < (int)ARRAY_SIZE(dodge_normal_steps) &&
-	       dodge_normal_steps[count].vbat < 4560)
-		count++;
-	if (count > PUC_MAXSAVE - puc_saved_n)
-		return -ENOSPC;
-	for (i = 0; i < count; i++) {
-		unsigned long addr = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
-
-		if (!puc_save_orig_locked(addr, dodge_normal_steps[i].ibus, target))
-			return -ENOSPC;
-	}
-	for (i = 0; i < count; i++) {
-		unsigned long addr = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
-
-		WRITE_ONCE(*(u32 *)addr, target);
-	}
-	return count;
-}
-
-/*
- * RMX5200 默认 UFCS 常温长表。档号从 0 开始，首次持续越过
- * 4530mV 后由 10 进入 11。两次记录分别约为 73% 和 77%。
- * 用原表已有的电流档过渡，保持 4560mV 起的收尾段。
- */
-static u32 puc_normal_ibus(u32 level)
-{
-	switch (level) {
-	case 11:
-		return 8500;
-	case 12:
-		return 6400;
-	default:
-		return 10900;
-	}
-}
-
-static bool puc_normal_row_matches(u32 num, u32 level, const u32 *row)
-{
-	static const struct {
-		u16 vbat;
-		u16 ibus;
-	} common[] = {
-		{4110, 10900}, {4120, 10000}, {4120, 9100}, {4120, 8500},
-		{4330, 8000}, {4330, 7500}, {4330, 7000}, {4330, 6500},
-		{4470, 6400}, {4470, 6000}, {4530, 5600}, {4530, 5500},
-		{4530, 5000}, {4560, 4800}, {4560, 4500}, {4560, 4000},
-		{4560, 3500}, {4560, 3000}, {4560, 2500}, {4560, 2000},
-	};
-
-	if ((num != 21 && num != 22) || level >= num || row[0] != 11000 ||
-	    row[3] != (level == num - 1) || row[4] != (level ? 0 : 30))
+	puc_rd(row, (const void *)addr, PUC_ROW_SZ);
+	if (row[0] != 11000 || row[2] != ma || row[3] != (i == n - 1) ||
+	    row[4] != (i == 0 && n >= 21 ? 30 : 0))
 		return false;
-	if (level == num - 1)
-		return row[1] == 4570 && row[2] == (num == 21 ? 1700 : 1100);
-	if (level == ARRAY_SIZE(common))
-		return row[1] == 4560 && row[2] == 1500;
-	/* 已改写或部分匹配的表无需再写。只认完整原表。 */
-	return row[1] == common[level].vbat && row[2] == common[level].ibus;
+	if (i == n - 1 && row[1] >= mv) {
+		for (k = 0; k < puc_saved_n; k++)
+			if (puc_saved[k].addr == addr + PUC_ROW_VBAT &&
+			    puc_saved[k].patched == row[1])
+				return puc_saved[k].orig == mv;
+	}
+	return row[1] == mv;
 }
+
+static void curve_drop_locked(void)
+{
+	if (curve_changed && curve_restore_skips < 0x7fffffff)
+		curve_restore_skips++;
+	curve_rows = 0;
+	curve_changed = curve_n = curve_level = curve_off = 0;
+}
+
+static void curve_restore_locked(void)
+{
+	u32 i;
+
+	for (i = 0; i < curve_n; i++) {
+		unsigned long a = curve_rows + i * PUC_ROW_SZ;
+
+		if (!(curve_changed & (1u << i)))
+			continue;
+		if (curve_row_ok(a, curve_n, i, curve_values[curve_off + i]))
+			WRITE_ONCE(*(u32 *)(a + PUC_ROW_IBUS), curve_factory(curve_n, i));
+		else if (curve_restore_skips < 0x7fffffff)
+			curve_restore_skips++;
+	}
+	curve_rows = 0;
+	curve_changed = curve_n = curve_level = curve_off = 0;
+}
+
+static void curve_forget_match(unsigned long rows, u32 n)
+{
+	unsigned long flags;
+
+	if (!READ_ONCE(curve_on))
+		return;
+	puc_lock(&flags);
+	if (curve_rows && rows == curve_rows && n == curve_n)
+		curve_restore_locked();
+	else
+		curve_drop_locked();
+	puc_unlock(flags);
+}
+
+static void curve_commit(const u16 *next)
+{
+	unsigned long flags;
+	int i;
+
+	puc_lock(&flags);
+	if (next && curve_on) {
+		for (i = 0; i < CURVE_COUNT; i++)
+			if (curve_values[i] != next[i])
+				break;
+		if (i == CURVE_COUNT) {
+			puc_unlock(flags);
+			return;
+		}
+	}
+	WRITE_ONCE(curve_on, false);
+	curve_restore_locked();
+	if (next) {
+		memcpy(curve_values, next, sizeof(curve_values));
+		WRITE_ONCE(curve_on, true);
+	}
+	puc_unlock(flags);
+}
+
+static void curve_update(unsigned long puc, unsigned long desc, unsigned long rows, u32 n)
+{
+	unsigned long flags;
+	u32 i, t, level, off = 0;
+	bool owned;
+
+	puc_lock(&flags);
+	if (!READ_ONCE(curve_on))
+		goto out;
+	if (curve_rows == rows && curve_n != n) {
+		/* The address no longer describes the table we touched. */
+		curve_drop_locked();
+		goto out;
+	}
+	if (atomic_read(&puc_poisoned) ||
+	    puc_rd_u64((const void *)(puc + g_desc_off)) != desc ||
+	    puc_rd_u64((const void *)desc) != rows ||
+	    puc_rd_u32((const void *)(desc + 8)) != n) {
+		curve_drop_locked();
+		goto out;
+	}
+	level = puc_rd_u32((const void *)(puc + g_desc_off + 8));
+	if (level >= n)
+		goto clear;
+	for (t = 0; t < ARRAY_SIZE(curve_sizes); t++) {
+		if (curve_sizes[t] == n)
+			break;
+		off += curve_sizes[t];
+	}
+	if (t == ARRAY_SIZE(curve_sizes))
+		goto clear;
+	owned = curve_rows == rows && curve_n == n;
+	if (!owned)
+		curve_restore_locked();
+	for (i = 0; i < n; i++) {
+		u32 expected = owned ? curve_values[off + i] : curve_factory(n, i);
+
+		if (!curve_row_ok(rows + i * PUC_ROW_SZ, n, i, expected))
+			goto clear;
+	}
+	if (!owned) {
+		curve_rows = rows;
+		curve_n = n;
+		curve_off = off;
+		for (i = 0; i < n; i++) {
+			unsigned long a = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
+
+			if (curve_values[off + i] == curve_factory(n, i))
+				continue;
+			WRITE_ONCE(*(u32 *)a, (u32)curve_values[off + i]);
+			curve_changed |= 1u << i;
+		}
+	}
+	curve_level = level;
+	goto out;
+clear:
+	curve_restore_locked();
+out:
+	puc_unlock(flags);
+}
+
+static int curve_set(const char *s, const struct kernel_param *kp)
+{
+	u16 next[CURVE_COUNT];
+
+	if (!s)
+		return -EINVAL;
+
+	if (s[0] == '0' && (s[1] == 0 || (s[1] == '\n' && s[2] == 0))) {
+		curve_commit(NULL);
+		return 0;
+	}
+	if (!puc_kp_ok || atomic_read(&puc_poisoned))
+		return -ENODEV;
+	if (curve_parse(s, next))
+		return -EINVAL;
+	curve_commit(next);
+	return 0;
+}
+
+static int curve_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int i, len = 0;
+	u16 copy[CURVE_COUNT];
+	bool active;
+
+	puc_lock(&flags);
+	active = curve_on;
+	memcpy(copy, curve_values, sizeof(copy));
+	puc_unlock(flags);
+	if (!active) {
+		buf[len++] = '0';
+	} else {
+		for (i = 0; i < CURVE_COUNT; i++) {
+			if (i)
+				buf[len++] = ',';
+			len += int_str(buf + len, copy[i]);
+		}
+	}
+	buf[len++] = '\n';
+	return len;
+}
+
+static int curve_stat_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int len, n, level, ma, skips;
+
+	puc_lock(&flags);
+	n = curve_n;
+	skips = curve_restore_skips;
+	level = n ? (int)curve_level : -1;
+	ma = n ? curve_values[curve_off + curve_level] : 0;
+	puc_unlock(flags);
+	len = int_str(buf, n);
+	buf[len++] = ' ';
+	len += int_str(buf + len, level);
+	buf[len++] = ' ';
+	len += int_str(buf + len, ma);
+	buf[len++] = ' ';
+	len += int_str(buf + len, skips);
+	buf[len++] = '\n';
+	return len;
+}
+
+static const struct kernel_param_ops curve_ops = { .set = curve_set, .get = curve_get };
+module_param_cb(ufcs_curve, &curve_ops, NULL, 0600);
+MODULE_PARM_DESC(ufcs_curve, "0 = restore; CSV mA for normal 21/22/9/8/5/6/2/3-row UFCS profiles");
+static const struct kernel_param_ops curve_stat_ops = { .get = curve_stat_get };
+module_param_cb(ufcs_curve_stat, &curve_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(ufcs_curve_stat, "last matched rows, level at entry, configured mA, restore skips");
 
 /* 读路径统一经 puc_rd 逐行校验（仅占 20B 栈帧，避免在 kprobe 栈上分配 640B 数组），
  * 先全表校验再持锁原子保存并写入，任一异常均跳过或 fail-closed。*/
 static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	unsigned long puc = (unsigned long)regs->regs[0];
-	unsigned long desc, rows;
-	u32 num, prev_vbat = 0, row[5];
-	int i, early_count = 0;
-	bool normal_curve = true;
+	unsigned long desc, rows = 0;
+	u32 num = 0, prev_vbat = 0, row[5];
+	int want, i;
 
-	if (!READ_ONCE(ladder_hook) || !kaddr_valid(puc) || (puc & 7))
+	if (!READ_ONCE(ladder_hook) && !READ_ONCE(curve_on))
 		return 0;
+	if (!kaddr_valid(puc) || (puc & 7)) {
+		curve_forget_match(rows, num);
+		return 0;
+	}
 
 	atomic_inc(&puc_calls);
 
-	if (atomic_read(&puc_poisoned) && !READ_ONCE(ladder_force))
+	if (atomic_read(&puc_poisoned) && !READ_ONCE(ladder_force)) {
+		curve_forget_match(rows, num);
 		return 0;
+	}
 
 	desc = puc_rd_u64((const void *)(puc + (unsigned long)g_desc_off));
-	if (!kaddr_valid(desc) || (desc & 7))
+	if (!kaddr_valid(desc) || (desc & 7)) {
+		curve_forget_match(rows, num);
 		return puc_skip(1, "curve_desc ptr", 0, (u32)desc);
+	}
 	rows = puc_rd_u64((const void *)desc);
 	num  = puc_rd_u32((const void *)(desc + 0x8));
-	if (!kaddr_valid(rows) || (rows & 3))
+	if (!kaddr_valid(rows) || (rows & 3)) {
+		curve_forget_match(rows, num);
 		return puc_skip(2, "rows ptr", num, (u32)rows);
-	if (num < 1 || num > PUC_MAXROWS)
+	}
+	if (num < 1 || num > PUC_MAXROWS) {
+		curve_forget_match(rows, num);
 		return puc_skip(3, "num out of range", num, PUC_MAXROWS);
-
-	/* 只读诊断：打印本机实际曲线，不改变任何写入行为。 */
-	if (READ_ONCE(ladder_probe)) {
-		pr_info("cvchg: PUC_DIAG puc=%px desc=%px rows=%px num=%u want=%d\n",
-			(void *)puc, (void *)desc, (void *)rows, num, READ_ONCE(ladder_vbat));
-		for (i = 0; i < (int)num; i++) {
-			puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
-			pr_info("cvchg: PUC_DIAG row[%d]=%u,%u,%u,%u,%u\n",
-				i, row[0], row[1], row[2], row[3], row[4]);
-		}
-		WRITE_ONCE(ladder_probe, false);
 	}
 
-	/* 全表逐行校验。布局来自 ostrategy.h 的 packed struct：
-	 * row[0]=target_vbus, row[1]=target_vbat, row[2]=target_ibus,
-	 * row[3]=exit（非零表示末档）, row[4]=target_time。 */
+	/* 全表逐行校验：
+	 * 行布局（共 0x14 = 20B，5×u32，离线 RE 确认）：
+	 *   row[0] (+0x00): target_vbus (mV, 合法 0..12000)
+	 *   row[1] (+0x04): target_vbat (mV, 合法 3800..4700，逐行单调不减)
+	 *   row[2] (+0x08): target_ibus (mA, 合法 0..20000)
+	 *   row[3] (+0x0c): flags（仅低 3 位有效，末档 bit0 必须置 1）
+	 *   row[4] (+0x10): target_time (s)
+	 * 循环正常结束时，row[0..4] 即为末档行（num - 1）。*/
 	for (i = 0; i < (int)num; i++) {
 		puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
-		if ((int)row[0] < 0 || row[0] > 22000 ||
-		    (int)row[1] < 3800 || row[1] > 4700 ||
-		    (int)row[2] < 0 || row[2] > 20000 ||
-		    (int)row[3] < 0 || row[3] > 20000 || row[4] > 65535)
+		if (row[1] < 3800 || row[1] > 4700 || row[2] > 20000 ||
+		    row[0] > 12000 || (row[3] & ~7u)) {
+			curve_forget_match(rows, num);
 			return puc_skip(4, "row range", num, row[1]);
-		if (i && row[1] < prev_vbat)
+		}
+		if (i && row[1] < prev_vbat) {
+			curve_forget_match(rows, num);
 			return puc_skip(5, "row order", num, row[1]);
-		if (normal_curve && !puc_normal_row_matches(num, i, row))
-			normal_curve = false;
+		}
 		prev_vbat = row[1];
 	}
-	if (row[3] == 0)
-		return puc_skip(6, "last exit not set", num, row[3]);
-
-	puc_rd(row, (const void *)rows, PUC_ROW_SZ);
-	if (row[0] == 0 || row[0] > 11000 || row[2] == 0 || row[2] > 11000)
-		return puc_skip(7, "first-step bus range", num, row[0]);
-
-	if (ufcs_early_ibus_ma > 9100 && row[2] == 9100) {
-		unsigned long flags;
-
-		puc_lock(&flags);
-		if (READ_ONCE(ladder_hook) && !atomic_read(&puc_poisoned) &&
-		    puc_rd_u64((const void *)(puc + g_desc_off)) == desc &&
-		    puc_rd_u64((const void *)desc) == rows &&
-		    puc_rd_u32((const void *)(desc + 8)) == num)
-			early_count = puc_apply_early_locked(rows, num, ufcs_early_ibus_ma);
-		puc_unlock(flags);
-		if (early_count < 0) {
-			puc_poison("save table full");
-			return 0;
-		}
-		if (early_count) {
-			atomic_add(early_count, &puc_patch);
-			pr_info("cvchg: UFCS early silicon_p_dodge num=%u first=9100 target=%d patched=%d\n",
-				num, ufcs_early_ibus_ma, early_count);
-		}
+	if (!(row[3] & 1u)) {
+		curve_forget_match(rows, num);
+		return puc_skip(6, "last flag bit0 not set", num, row[3]);
 	}
 
-	/* 未匹配表（含温区表和 PPS）保持原样。 */
-	if (normal_curve) {
+	if (READ_ONCE(curve_on))
+		curve_update(puc, desc, rows, num);
+	if (!READ_ONCE(ladder_hook))
+		return 0;
+
+	want = READ_ONCE(ladder_vbat);
+
+	if (READ_ONCE(ladder_probe) && (atomic_read(&puc_calls) % 50) == 0)
+		pr_info("cvchg: puc num=%u last=[%u %u %u %u]\n",
+			num, row[0], row[1], row[2], row[3]);
+
+	/* 末档抬 target_vbat（解除 curve exit）：二次检查 ladder_hook + 保存原值 + 写入同一把锁 */
+	if (row[1] >= 4000 && want >= 4400 && want > (int)row[1] && want <= 4600) {
+		unsigned long a = rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
 		unsigned long flags;
-		u32 old[12], mv[12];
-		bool full = false, applied = false;
+		u32 cur_vbat = row[1];
+		bool did_patch = false;
+		bool table_full = false;
 
 		puc_lock(&flags);
-		if (!READ_ONCE(ladder_hook) || atomic_read(&puc_poisoned) ||
-		    puc_rd_u64((const void *)(puc + g_desc_off)) != desc ||
-		    puc_rd_u64((const void *)desc) != rows ||
-		    puc_rd_u32((const void *)(desc + 8)) != num)
-			goto out_unlock;
-		for (i = 0; i < (int)num; i++) {
-			puc_rd(row, (const void *)(rows + i * PUC_ROW_SZ), PUC_ROW_SZ);
-			if (!puc_normal_row_matches(num, i, row))
-				goto out_unlock;
-			if (i >= 1 && i <= (int)ARRAY_SIZE(old)) {
-				old[i - 1] = row[2];
-				mv[i - 1] = row[1];
+		if (READ_ONCE(ladder_hook) &&
+		    (!atomic_read(&puc_poisoned) || READ_ONCE(ladder_force))) {
+			cur_vbat = puc_rd_u32((const void *)a);
+			if (cur_vbat >= 4000 && want > (int)cur_vbat && want <= 4600) {
+				if (puc_save_orig_locked(a, cur_vbat, (u32)want)) {
+					WRITE_ONCE(*(u32 *)a, (u32)want);
+					did_patch = true;
+				} else {
+					table_full = true;
+				}
 			}
 		}
-
-		/* 先为整组留足还原空间，写入期间不释放锁。 */
-		if (PUC_MAXSAVE - puc_saved_n < (int)ARRAY_SIZE(old)) {
-			full = true;
-			goto out_unlock;
-		}
-		for (i = 1; i <= (int)ARRAY_SIZE(old); i++) {
-			unsigned long a = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
-
-			if (!puc_save_orig_locked(a, old[i - 1], puc_normal_ibus(i))) {
-				full = true;
-				goto out_unlock;
-			}
-		}
-		for (i = 1; i <= (int)ARRAY_SIZE(old); i++) {
-			unsigned long a = rows + i * PUC_ROW_SZ + PUC_ROW_IBUS;
-
-			WRITE_ONCE(*(u32 *)a, puc_normal_ibus(i));
-		}
-		atomic_add(ARRAY_SIZE(old), &puc_patch);
-		applied = true;
-out_unlock:
 		puc_unlock(flags);
-		if (full)
+
+		if (table_full) {
 			puc_poison("save table full");
-		if (applied) {
-			for (i = 1; i <= (int)ARRAY_SIZE(old); i++)
-				pr_info("cvchg: puc row[%d] ibus %u -> %u (vbat=%u)\n",
-					i, old[i - 1], puc_normal_ibus(i), mv[i - 1]);
+			curve_forget_match(rows, num);
+		}
+		if (did_patch) {
+			atomic_inc(&puc_patch);
+			pr_info("cvchg: puc last row vbat %u -> %d (num=%u)\n",
+				cur_vbat, want, num);
 		}
 	}
 
@@ -1056,7 +1204,6 @@ static struct kprobe puc_kp = {
 	.pre_handler = puc_pre,
 };
 
-static bool puc_kp_ok;
 
 static int puc_stat_get(char *buf, const struct kernel_param *kp)
 {
@@ -1987,12 +2134,6 @@ static int __init cvchg_init(void)
 {
 	int ret;
 
-	if (ufcs_early_ibus_ma && (ufcs_early_ibus_ma < 9100 ||
-	    ufcs_early_ibus_ma > 10900 || ufcs_early_ibus_ma % 50)) {
-		pr_err("cvchg: invalid ufcs_early_ibus_ma=%d\n", ufcs_early_ibus_ma);
-		return -EINVAL;
-	}
-
 	if (ladder_dup_delta < 0) {
 		pr_err("cvchg: ladder_dup_delta=%d 非法（不得为负），拒绝加载\n",
 		       ladder_dup_delta);
@@ -2058,6 +2199,7 @@ puc_skip:;
 static void __exit cvchg_exit(void)
 {
 	WRITE_ONCE(full_hook, false);
+	WRITE_ONCE(curve_on, false);
 	WRITE_ONCE(ladder_hook, 0);
 	WRITE_ONCE(warm_hook, 0);
 	WRITE_ONCE(pdo_hook, false);
@@ -2089,6 +2231,7 @@ static void __exit cvchg_exit(void)
 		unregister_kprobe(&puc_kp);
 		puc_kp_ok = false;
 	}
+	curve_commit(NULL);
 	puc_restore_all();
 
 	if (vote_kp_ok) {
